@@ -147,11 +147,23 @@ to `eng`. OCR has a two-minute processing timeout and does not send documents
 to an OCR service. Each account's documents and search results are scoped to
 its verified server-side session.
 
-Try a query such as `refund policy` and inspect the returned chunks and source
-metadata. Search is vector-only cosine similarity; answer generation,
-citations, evaluation sets, hybrid retrieval, and reranking are later stages.
-Changing the embedding model or vector dimensions requires re-embedding stored
-documents and updating the matching database schema.
+Use **Search indexed chunks** to inspect cosine-similarity matches, or **Ask your
+documents** to run the baseline retrieval-augmented answer flow. Questions use
+the same Gemini query embedding model as search, retrieve the five closest
+chunks, and ask the existing Groq model to answer only from those excerpts. The
+answer prompt requires citations such as `[1]` and abstention when the excerpts
+do not contain an answer. Citation labels map back to the source file, page, and
+section metadata; unsupported citation labels are discarded. Retrieval and
+citations are scoped to the signed-in user's documents.
+
+For a manual baseline check, upload a document with known facts and ask one
+question whose answer is explicit in the document, then ask about a fact that is
+absent. Confirm that the first answer cites the matching source and page, and
+that the second says "I don't know based on the documents I can access." This is
+a prompt-based baseline rather than a formal evaluation set; hybrid retrieval
+and reranking are not included. Changing the embedding model or vector
+dimensions requires re-embedding stored documents and updating the matching
+database schema.
 
 ## Chat behavior
 

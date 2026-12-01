@@ -31,8 +31,8 @@ async function DocumentsContent() {
       <header>
         <h1 className="text-2xl font-semibold">Your documents</h1>
         <p className="mt-2 text-sm text-zinc-600 dark:text-zinc-400">
-          Upload text-based files, then inspect the closest matching chunks for a
-          query. Only your account can access these documents.
+          Upload documents, ask questions grounded in their contents, and inspect
+          the cited sources. Only your account can access these documents.
         </p>
       </header>
       <DocumentWorkspace />

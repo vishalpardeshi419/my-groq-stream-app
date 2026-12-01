@@ -21,6 +21,19 @@ type SearchResult = {
   similarity: number;
 };
 
+type AnswerCitation = {
+  id: number;
+  chunkId: string;
+  sourceFile: string;
+  pageNumber: number | null;
+  sectionTitle: string | null;
+};
+
+type AnswerResult = {
+  answer: string;
+  citations: AnswerCitation[];
+};
+
 async function readJson(response: Response) {
   return (await response.json()) as Record<string, unknown>;
 }
@@ -30,10 +43,14 @@ export function DocumentWorkspace() {
   const [uploadResult, setUploadResult] = useState<UploadResult | null>(null);
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<SearchResult[]>([]);
+  const [answerQuery, setAnswerQuery] = useState("");
+  const [answerResult, setAnswerResult] = useState<AnswerResult | null>(null);
   const [error, setError] = useState("");
+  const [answerError, setAnswerError] = useState("");
   const [status, setStatus] = useState("");
   const [isUploading, setIsUploading] = useState(false);
   const [isSearching, setIsSearching] = useState(false);
+  const [isAnswering, setIsAnswering] = useState(false);
 
   async function uploadDocument(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -112,6 +129,37 @@ export function DocumentWorkspace() {
     }
   }
 
+  async function askDocuments(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setAnswerError("");
+    setAnswerResult(null);
+    setIsAnswering(true);
+    try {
+      const response = await fetch("/api/documents/answer", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ query: answerQuery }),
+      });
+      const body = await readJson(response);
+      if (!response.ok) {
+        throw new Error(
+          typeof body.error === "string"
+            ? body.error
+            : "Unable to answer from your documents.",
+        );
+      }
+      setAnswerResult(body as AnswerResult);
+    } catch (askError) {
+      setAnswerError(
+        askError instanceof Error
+          ? askError.message
+          : "Unable to answer from your documents.",
+      );
+    } finally {
+      setIsAnswering(false);
+    }
+  }
+
   return (
     <div className="space-y-6">
       <section className="space-y-4 rounded-lg border border-zinc-200 p-5 dark:border-zinc-800">
@@ -147,6 +195,59 @@ export function DocumentWorkspace() {
               {uploadResult.extractedTextPreview}
             </pre>
           </details>
+        )}
+      </section>
+
+      <section className="space-y-4 rounded-lg border border-zinc-200 p-5 dark:border-zinc-800">
+        <h2 className="text-lg font-medium">Ask your documents</h2>
+        <p className="text-sm text-zinc-600 dark:text-zinc-400">
+          Answers use your indexed documents only and include citations to the
+          source file and page when available.
+        </p>
+        <form onSubmit={askDocuments} className="flex gap-2">
+          <input
+            aria-label="Question about your documents"
+            value={answerQuery}
+            onChange={(event) => setAnswerQuery(event.currentTarget.value)}
+            maxLength={1_000}
+            placeholder="Ask a question answered by your documents"
+            className="min-w-0 flex-1 rounded border border-zinc-300 bg-transparent px-3 py-2 text-sm dark:border-zinc-700"
+          />
+          <button
+            type="submit"
+            disabled={!answerQuery.trim() || isAnswering}
+            className="rounded bg-blue-600 px-4 py-2 text-sm text-white disabled:opacity-50"
+          >
+            {isAnswering ? "Answering…" : "Ask"}
+          </button>
+        </form>
+        {answerResult && (
+          <div className="space-y-3 rounded bg-zinc-50 p-4 dark:bg-zinc-900">
+            <p className="whitespace-pre-wrap text-sm">{answerResult.answer}</p>
+            {answerResult.citations.length > 0 && (
+              <div className="space-y-1 border-t border-zinc-200 pt-3 dark:border-zinc-800">
+                <h3 className="text-xs font-semibold uppercase tracking-wide text-zinc-600 dark:text-zinc-400">
+                  Sources
+                </h3>
+                <ol className="space-y-1 text-sm">
+                  {answerResult.citations.map((citation) => (
+                    <li key={citation.id}>
+                      <span className="font-medium">[{citation.id}]</span>{" "}
+                      {citation.sourceFile}
+                      {citation.pageNumber != null &&
+                        ` · Page ${citation.pageNumber}`}
+                      {citation.sectionTitle && ` · ${citation.sectionTitle}`}
+                    </li>
+                  ))}
+                </ol>
+              </div>
+            )}
+          </div>
+        )}
+        {answerError && (
+          <p role="alert" className="text-sm text-red-600">
+            {answerError}
+          </p>
         )}
       </section>
 
