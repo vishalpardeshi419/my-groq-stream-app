@@ -80,3 +80,18 @@ export function mapAnswerCitations(
     citations: [...citedSources.values()],
   };
 }
+
+export function getCitedDocumentAnswer(
+  answer: string,
+  sources: AnswerCitation[],
+) {
+  const mapped = mapAnswerCitations(answer, sources);
+  if (
+    sources.length === 0 ||
+    !mapped.answer ||
+    mapped.citations.length === 0
+  ) {
+    return { answer: NO_DOCUMENT_ANSWER, citations: [] };
+  }
+  return mapped;
+}

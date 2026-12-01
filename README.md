@@ -168,6 +168,8 @@ database schema.
 ## Chat behavior
 
 - The client uses AI SDK's UI message stream to receive Groq responses and transient request metrics.
+- JavaScript-related questions are automatically routed to document retrieval; unrelated questions keep the existing general chat behavior and tools. The server detects JavaScript topics, requires sign-in for those questions, embeds the latest question with Gemini, retrieves the five closest chunks from only that account's documents, and sends just that question plus the retrieved-context prompt to Groq.
+- JavaScript document answers are buffered until generation finishes so unknown citation labels can be removed before display. The response includes source metadata only for valid cited chunk IDs, and those citations are stored with the assistant message. If retrieval returns no chunks or the answer has no valid citations, the UI shows the fixed "I don't know based on the documents I can access." response. JavaScript questions are treated independently; previous chat turns are not sent as evidence.
 - The API route converts incoming UI messages to model messages before generation.
 - You can stop an in-progress response; the request's abort signal is forwarded to the model stream.
 - The route currently uses `openai/gpt-oss-120b` and the default assistant prompt in `lib/prompts.ts`.

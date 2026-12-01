@@ -44,6 +44,15 @@ import {
   TOKEN_PREFLIGHT_SAFETY_MARGIN,
 } from "@/lib/token-preflight";
 import { SYSTEM_PROMPTS } from "@/lib/prompts";
+import {
+  buildDocumentAnswerPrompt,
+  getCitedDocumentAnswer,
+  NO_DOCUMENT_ANSWER,
+  type AnswerCitation,
+} from "@/lib/rag/answer";
+import { embedQuery } from "@/lib/rag/embeddings";
+import { isJavaScriptQuestion } from "@/lib/rag/question-routing";
+import { searchDocumentChunks } from "@/lib/rag/store";
 
 export const maxDuration = 30; // Max execution time for serverless deployment
 
@@ -210,6 +219,60 @@ export async function POST(req: Request) {
     );
   }
 
+  const latestMessage = messages.at(-1);
+  const latestQuestion =
+    latestMessage?.role === "user"
+      ? latestMessage.parts
+          .filter((part) => part.type === "text")
+          .map((part) => part.text)
+          .join("\n")
+          .trim()
+      : "";
+  const documentMode = isJavaScriptQuestion(latestQuestion);
+  let documentQuestion: string | null = null;
+  let documentSystemPrompt: string | null = null;
+  let documentSources: AnswerCitation[] = [];
+  if (documentMode) {
+    if (!userId) {
+      return Response.json(
+        { error: "Sign in to ask questions about your JavaScript documents." },
+        { status: 401 },
+      );
+    }
+
+    const parsedQuestion = z.string().trim().min(1).max(1_000).safeParse(latestQuestion);
+    if (!parsedQuestion.success) {
+      return Response.json(
+        { error: "Ask a document question of up to 1,000 characters." },
+        { status: 400 },
+      );
+    }
+
+    documentQuestion = parsedQuestion.data;
+    const authenticatedUserId = userId;
+    try {
+      const embedding = await embedQuery(parsedQuestion.data);
+      const chunks = await searchDocumentChunks({
+        userId: authenticatedUserId,
+        embedding,
+        topK: 5,
+      });
+      const answerPrompt = buildDocumentAnswerPrompt(chunks);
+      documentSystemPrompt = answerPrompt.system;
+      documentSources = answerPrompt.sources;
+    } catch (error) {
+      logStructuredEvent("chat.rag.retrieval.failed", {
+        chatId,
+        userId,
+        errorType: error instanceof Error ? error.name : typeof error,
+      });
+      return Response.json(
+        { error: "Unable to retrieve your documents. Check server logs and retry." },
+        { status: 503 },
+      );
+    }
+  }
+
   let session;
   try {
     session = await getChatSession(chatId, userId);
@@ -229,7 +292,18 @@ export async function POST(req: Request) {
   const requestId = randomUUID();
   const startedAt = Date.now();
   const requestedAt = new Date(startedAt).toISOString();
-  const modelMessages = await convertToModelMessages(messages);
+  if (documentMode) {
+    logStructuredEvent("chat.rag.context.prepared", {
+      requestId,
+      chatId,
+      retrievedChunkCount: documentSources.length,
+      retrievedChunkIds: documentSources.map((source) => source.chunkId),
+    });
+  }
+  const documentQuestionText = documentQuestion ?? "";
+  const modelMessages = documentMode
+    ? [{ role: "user" as const, content: documentQuestionText }]
+    : await convertToModelMessages(messages);
   const compactedHistory = compactToolResultHistory(modelMessages);
   if (compactedHistory.compactedCount > 0) {
     logStructuredEvent("agent.context.tool_results_compacted", {
@@ -240,8 +314,8 @@ export async function POST(req: Request) {
   }
   const estimate = estimateInputTokens({
     messages: compactedHistory.messages,
-    systemPrompt: CHAT_SYSTEM_PROMPT,
-    toolSchemas: CHAT_TOOL_SCHEMAS,
+    systemPrompt: documentSystemPrompt ?? CHAT_SYSTEM_PROMPT,
+    toolSchemas: documentMode ? [] : CHAT_TOOL_SCHEMAS,
   });
 
   if (estimate === null) {
@@ -314,17 +388,23 @@ export async function POST(req: Request) {
   }
 
   const trustedMessages = runState.messages;
-  const convertedTrustedMessages = await convertToModelMessages(trustedMessages);
+  const convertedTrustedMessages = documentMode
+    ? []
+    : await convertToModelMessages(trustedMessages);
   const trustedModelMessages =
-    compactToolResultHistory(convertedTrustedMessages).messages;
-  const tools = createChatTools(chatId, requestId);
+    documentMode
+      ? [{ role: "user" as const, content: documentQuestionText }]
+      : compactToolResultHistory(convertedTrustedMessages).messages;
+  const tools = documentMode ? undefined : createChatTools(chatId, requestId);
   let completedSteps = runState.stepCount;
 
   const stream = createUIMessageStream({
     onError: () =>
       "The assistant encountered an unexpected error. Any verified partial results remain above; please try again.",
-    execute: ({ writer }) => {
+    execute: async ({ writer }) => {
       let partialResponse = "";
+      let documentAnswer = "";
+      let documentCitations: AnswerCitation[] = [];
       let metricsLogged = false;
       let tokenBudgetExceeded = false;
       let stepLimitExceeded = false;
@@ -359,9 +439,11 @@ export async function POST(req: Request) {
         const id = randomUUID();
         runNotice = notice;
         runNoticeMessageId = id;
-        writer.write({ type: "text-start", id });
-        writer.write({ type: "text-delta", id, delta: notice });
-        writer.write({ type: "text-end", id });
+        if (!documentMode) {
+          writer.write({ type: "text-start", id });
+          writer.write({ type: "text-delta", id, delta: notice });
+          writer.write({ type: "text-end", id });
+        }
         partialResponse += notice;
       };
       const sendFinalMetrics = (
@@ -398,7 +480,7 @@ export async function POST(req: Request) {
         requestId,
         chatId,
         estimatedInputTokens,
-        system: CHAT_SYSTEM_PROMPT,
+        system: documentSystemPrompt ?? CHAT_SYSTEM_PROMPT,
         messages: trustedModelMessages,
         tools,
         toolCallConcurrency: 5,
@@ -519,6 +601,11 @@ export async function POST(req: Request) {
                 : runStopReason === "tool-correction-limit"
                   ? "\n\nI could not produce a valid tool call after two corrections. Please rephrase the request."
                   : "";
+          if (documentMode) {
+            const mapped = getCitedDocumentAnswer(text, documentSources);
+            documentAnswer = mapped.answer;
+            documentCitations = mapped.citations;
+          }
           if (runNotice) appendRunNotice(runNotice);
           sendFinalMetrics(
             runStopReason ? "failed" : "completed",
@@ -528,12 +615,20 @@ export async function POST(req: Request) {
           await saveMessageToDatabase({
             chatId,
             role: "assistant",
-            content: `${text}${runNotice}`,
+            content: `${documentMode ? documentAnswer : text}${runNotice}`,
             status: runStopReason ? "failed" : "completed",
           });
         },
 
         async onAbort({ steps }) {
+          if (documentMode) {
+            const mapped = getCitedDocumentAnswer(
+              partialResponse,
+              documentSources,
+            );
+            documentAnswer = mapped.answer;
+            documentCitations = mapped.citations;
+          }
           clearWallClockTimer();
           completedRunTokens = getRunTokenTotal({
             steps,
@@ -591,6 +686,86 @@ export async function POST(req: Request) {
           });
         },
       });
+
+      if (documentMode) {
+        const assistantMessageId = randomUUID();
+        let bufferedText = "";
+        writer.write({ type: "text-start", id: assistantMessageId });
+        try {
+          for await (const textDelta of result.textStream) {
+            bufferedText += textDelta;
+          }
+
+          const mapped = getCitedDocumentAnswer(
+            bufferedText,
+            documentSources,
+          );
+          const answer = documentAnswer || mapped.answer;
+          if (documentCitations.length === 0) {
+            documentCitations = mapped.citations;
+          }
+          const responseText = `${answer || NO_DOCUMENT_ANSWER}${runNotice}`;
+          writer.write({
+            type: "text-delta",
+            id: assistantMessageId,
+            delta: responseText,
+          });
+          writer.write({ type: "text-end", id: assistantMessageId });
+          if (documentCitations.length > 0) {
+            writer.write({
+              type: "data-document-citations",
+              data: documentCitations,
+            });
+          }
+
+          const assistantParts: UIMessage["parts"] = [
+            { type: "text", text: responseText },
+            ...(documentCitations.length > 0
+              ? [{
+                  type: "data-document-citations" as const,
+                  data: documentCitations,
+                }]
+              : []),
+          ];
+          await finishChatRun({
+            chatId,
+            userId,
+            messages: [
+              ...trustedMessages,
+              {
+                id: assistantMessageId,
+                role: "assistant",
+                parts: assistantParts,
+              },
+            ],
+            stepCount: completedSteps,
+            runTokenCount: completedRunTokens,
+          });
+          clearWallClockTimer();
+        } catch (error) {
+          clearWallClockTimer();
+          try {
+            await finishChatRun({
+              chatId,
+              userId,
+              messages: trustedMessages,
+              stepCount: completedSteps,
+              runTokenCount: completedRunTokens,
+            });
+          } catch (checkpointError) {
+            logStructuredEvent("chat.session.persistence.error", {
+              chatId,
+              operation: "checkpoint",
+              errorType:
+                checkpointError instanceof Error
+                  ? checkpointError.name
+                  : typeof checkpointError,
+            });
+          }
+          throw error;
+        }
+        return;
+      }
 
       writer.merge(
         toUIMessageStream({

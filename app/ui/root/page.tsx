@@ -27,7 +27,18 @@ type TokenAuditMetrics = {
   partialOutputTokenEstimate?: number;
 };
 
-type ChatData = { "token-audit": TokenAuditMetrics };
+type DocumentCitation = {
+  id: number;
+  chunkId: string;
+  sourceFile: string;
+  pageNumber: number | null;
+  sectionTitle: string | null;
+};
+
+type ChatData = {
+  "token-audit": TokenAuditMetrics;
+  "document-citations": DocumentCitation[];
+};
 type ChatMessage = UIMessage<unknown, ChatData>;
 type ChatToolPart = Extract<
   ChatMessage["parts"][number],
@@ -300,6 +311,33 @@ export default function ChatComponent() {
                   );
                 }
 
+                if (part.type === "data-document-citations") {
+                  if (message.role !== "assistant" || part.data.length === 0) {
+                    return null;
+                  }
+                  return (
+                    <section
+                      key={`${message.id}-document-citations`}
+                      className="mt-3 border-t border-gray-300 pt-2 text-xs dark:border-gray-600"
+                      aria-label="Document citations"
+                    >
+                      <h3 className="mb-1 font-semibold">Sources</h3>
+                      <ol className="space-y-1">
+                        {part.data.map((citation) => (
+                          <li key={`${citation.id}-${citation.chunkId}`}>
+                            <span className="font-medium">[{citation.id}]</span>{" "}
+                            {citation.sourceFile}
+                            {citation.pageNumber != null &&
+                              ` · Page ${citation.pageNumber}`}
+                            {citation.sectionTitle &&
+                              ` · ${citation.sectionTitle}`}
+                          </li>
+                        ))}
+                      </ol>
+                    </section>
+                  );
+                }
+
                 if (!isToolPart(part)) return null;
 
                 const toolName = part.type.slice("tool-".length);
@@ -488,39 +526,47 @@ export default function ChatComponent() {
           void sendMessage({ text });
           setInput("");
         }}
-        className="mt-2 flex gap-2 border-t pt-4"
+        className="mt-2 flex flex-col gap-2 border-t pt-4"
       >
-        <input
-          value={input}
-          onChange={(event) => setInput(event.currentTarget.value)}
-          placeholder={
-            pendingApproval
-              ? "Respond to the pending action above"
-              : "Ask Groq something..."
-          }
-          disabled={isRestoring || pendingApproval}
-          className="flex-1 rounded-lg border border-gray-300 bg-transparent px-4 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:opacity-60 dark:border-gray-700"
-        />
+        <p className="text-xs text-gray-500">
+          JavaScript questions use your indexed documents and citations; other
+          questions use general chat.
+          {!authSession &&
+            " Sign in to get document-based answers to JavaScript questions."}
+        </p>
+        <div className="flex gap-2">
+          <input
+            value={input}
+            onChange={(event) => setInput(event.currentTarget.value)}
+            placeholder={
+              pendingApproval
+                ? "Respond to the pending action above"
+                : "Ask Groq something..."
+            }
+            disabled={isRestoring || pendingApproval}
+            className="flex-1 rounded-lg border border-gray-300 bg-transparent px-4 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:opacity-60 dark:border-gray-700"
+          />
 
-        {isLoading ? (
-          <button
-            type="button"
-            onClick={stop}
-            className="flex min-w-[40px] items-center justify-center rounded-lg bg-red-500 p-2 text-white transition-colors hover:bg-red-600"
-            title="Stop generation"
-          >
-            <Square className="h-4 w-4 fill-current" />
-          </button>
-        ) : (
-          <button
-            type="submit"
-            disabled={!input.trim() || isRestoring || pendingApproval || !chatId}
-            className="flex min-w-[40px] items-center justify-center rounded-lg bg-blue-600 p-2 text-white transition-colors hover:bg-blue-700 disabled:opacity-50"
-            title="Send message"
-          >
-            <Send className="h-4 w-4" />
-          </button>
-        )}
+          {isLoading ? (
+            <button
+              type="button"
+              onClick={stop}
+              className="flex min-w-[40px] items-center justify-center rounded-lg bg-red-500 p-2 text-white transition-colors hover:bg-red-600"
+              title="Stop generation"
+            >
+              <Square className="h-4 w-4 fill-current" />
+            </button>
+          ) : (
+            <button
+              type="submit"
+              disabled={!input.trim() || isRestoring || pendingApproval || !chatId}
+              className="flex min-w-[40px] items-center justify-center rounded-lg bg-blue-600 p-2 text-white transition-colors hover:bg-blue-700 disabled:opacity-50"
+              title="Send message"
+            >
+              <Send className="h-4 w-4" />
+            </button>
+          )}
+        </div>
       </form>
     </div>
   );

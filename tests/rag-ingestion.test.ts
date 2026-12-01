@@ -13,8 +13,10 @@ import {
   parseDocument,
 } from "../lib/rag/parse-document";
 import { recognizeImageWithTesseract } from "../lib/rag/tesseract-ocr";
+import { isJavaScriptQuestion } from "../lib/rag/question-routing";
 import {
   buildDocumentAnswerPrompt,
+  getCitedDocumentAnswer,
   mapAnswerCitations,
   NO_DOCUMENT_ANSWER,
 } from "../lib/rag/answer";
@@ -138,6 +140,46 @@ test("grounded answer prompt labels excerpts and requires abstention and citatio
       sectionTitle: "Returns",
     },
   ]);
+});
+
+test("grounded answer prompt requires abstention when retrieval returns no chunks", () => {
+  const { system, sources } = buildDocumentAnswerPrompt([]);
+
+  assert.deepEqual(sources, []);
+  assert.ok(system.includes(NO_DOCUMENT_ANSWER));
+  assert.match(system, /<document_context>\s*<\/document_context>/);
+});
+
+test("grounded answers abstain when no valid citation supports the generated text", () => {
+  const source = {
+    id: 1,
+    chunkId: "chunk-a",
+    sourceFile: "policy.pdf",
+    pageNumber: 4,
+    sectionTitle: "Returns",
+  };
+
+  assert.deepEqual(getCitedDocumentAnswer("Unsupported answer.", [source]), {
+    answer: NO_DOCUMENT_ANSWER,
+    citations: [],
+  });
+  assert.deepEqual(getCitedDocumentAnswer("Any answer [1].", []), {
+    answer: NO_DOCUMENT_ANSWER,
+    citations: [],
+  });
+});
+
+test("chat routing detects JavaScript topics without routing explicit other languages", () => {
+  assert.equal(
+    isJavaScriptQuestion(
+      "can you tell me Comparison Operators? in java script? with example",
+    ),
+    true,
+  );
+  assert.equal(isJavaScriptQuestion("Why does 5 === '5' return false?"), true);
+  assert.equal(isJavaScriptQuestion("How do Python comparison operators work?"), false);
+  assert.equal(isJavaScriptQuestion("How do comparison operators work in Python?"), false);
+  assert.equal(isJavaScriptQuestion("What is the capital of Japan?"), false);
 });
 
 test("answer citations map to unique sources and discard unknown labels", () => {
