@@ -170,7 +170,15 @@ database schema.
 - The client uses AI SDK's UI message stream to receive Groq responses and transient request metrics.
 - JavaScript-related questions are automatically routed to document retrieval; unrelated questions keep the existing general chat behavior and tools. The server detects JavaScript topics, requires sign-in for those questions, embeds the latest question with Gemini, retrieves the five closest chunks from only that account's documents, and sends just that question plus the retrieved-context prompt to Groq.
 - JavaScript document answers are buffered until generation finishes so unknown citation labels can be removed before display. The response includes source metadata only for valid cited chunk IDs, and those citations are stored with the assistant message. If retrieval returns no chunks or the answer has no valid citations, the UI shows the fixed "I don't know based on the documents I can access." response. JavaScript questions are treated independently; previous chat turns are not sent as evidence.
-- The API route converts incoming UI messages to model messages before generation.
+- The chat client sends only the latest user message and chat ID. The API loads the
+  server-owned transcript scoped to that chat's authenticated owner (or existing
+  anonymous session), validates and appends the new message under a database row
+  lock, and builds model context from that trusted history. Tool approvals use a separate compact decision payload;
+  the server applies it to the saved pending tool call rather than accepting a
+  client-resubmitted transcript.
+- Repeated message IDs are rejected, so retried requests cannot append or run the
+  same user message twice. History remains in `chat_agent_sessions`; no separate
+  message table is used.
 - You can stop an in-progress response; the request's abort signal is forwarded to the model stream.
 - The route currently uses `openai/gpt-oss-120b` and the default assistant prompt in `lib/prompts.ts`.
 - `lib/llm.ts` centralizes the Groq model, optional OpenAI fallback, output-token limit, retry policy, SDK call, and LLM lifecycle logging.
@@ -185,9 +193,11 @@ database schema.
 ## Token auditing
 
 - Before sending a request, the API route estimates input usage from the system prompt, text/reasoning/tool history, serialized tool schemas, and a 1,024-token safety reserve using the `gpt-oss-120b` tokenizer. Provider-reported usage remains authoritative.
-- Requests above `MAX_INPUT_TOKENS` are rejected with HTTP 413. The configured value is capped to leave room within the model context window for the response.
+- When history exceeds the budget, the route drops the oldest complete user turns until the most recent context fits. The full transcript remains stored; only the recent suffix is sent to the model. If the latest turn alone exceeds `MAX_INPUT_TOKENS`, it is rejected with HTTP 413. The configured value is capped to leave room within the model context window for the response.
 - Responses are limited to 4096 output tokens.
 - Tool results are capped before entering the model context. Older tool results are compacted while the most recent four messages are retained.
+- Older turns are not summarized yet, and long-term user memory is not implemented. Those remain separate future features rather than being mixed into chat-session history.
+- If added, durable memory should live in a separate user-scoped store, be explicitly editable/deletable, be retrieved only when relevant, and avoid sensitive or unnecessary facts.
 - The UI and server logs include the request timestamp, latency, estimated input tokens, and provider-reported input/output usage when available. Aborted or failed requests may not have final provider usage; their logs include an estimate of any partial text output.
 - The current chat UI is text-only. The route rejects non-text content rather than silently undercounting images or files.
 

@@ -15,6 +15,13 @@ export type TokenPreflightEstimate = {
   safetyMarginTokens: number;
 };
 
+export type RecentContextSelection = {
+  messages: ModelMessage[] | null;
+  estimate: TokenPreflightEstimate | null;
+  droppedMessageCount: number;
+  compactedToolResultCount: number;
+};
+
 function getMessageText(message: ModelMessage): string | null {
   if (typeof message.content === "string") return message.content;
 
@@ -139,4 +146,52 @@ export function isWithinInputTokenBudget(
   budget: number,
 ) {
   return Number.isFinite(estimate) && estimate <= budget;
+}
+
+export function selectRecentContextWithinBudget({
+  messages,
+  systemPrompt,
+  toolSchemas,
+  maxInputTokens,
+}: {
+  messages: ModelMessage[];
+  systemPrompt: string;
+  toolSchemas: unknown;
+  maxInputTokens: number;
+}): RecentContextSelection {
+  const userMessageIndexes = messages.flatMap((message, index) =>
+    message.role === "user" ? [index] : [],
+  );
+  let latestEstimate: TokenPreflightEstimate | null = null;
+  let latestCompactedToolResultCount = 0;
+
+  for (const startIndex of userMessageIndexes) {
+    const compacted = compactToolResultHistory(messages.slice(startIndex));
+    const estimate = estimateInputTokens({
+      messages: compacted.messages,
+      systemPrompt,
+      toolSchemas,
+    });
+    latestEstimate = estimate;
+    latestCompactedToolResultCount = compacted.compactedCount;
+
+    if (
+      estimate &&
+      isWithinInputTokenBudget(estimate.estimatedInputTokens, maxInputTokens)
+    ) {
+      return {
+        messages: compacted.messages,
+        estimate,
+        droppedMessageCount: startIndex,
+        compactedToolResultCount: compacted.compactedCount,
+      };
+    }
+  }
+
+  return {
+    messages: null,
+    estimate: latestEstimate,
+    droppedMessageCount: messages.length,
+    compactedToolResultCount: latestCompactedToolResultCount,
+  };
 }

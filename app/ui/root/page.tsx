@@ -39,6 +39,12 @@ type ChatData = {
   "token-audit": TokenAuditMetrics;
   "document-citations": DocumentCitation[];
 };
+type ChatApprovalResponse = {
+  id: string;
+  approved: boolean;
+  reason?: string;
+  input?: unknown;
+};
 type ChatMessage = UIMessage<unknown, ChatData>;
 type ChatToolPart = Extract<
   ChatMessage["parts"][number],
@@ -69,14 +75,28 @@ export default function ChatComponent() {
   const [editingApprovalId, setEditingApprovalId] = useState<string | null>(null);
   const [editedInputs, setEditedInputs] = useState<Record<string, string>>({});
   const [declineReason, setDeclineReason] = useState(defaultDeclineReason);
+  const [approvalResponses, setApprovalResponses] = useState<
+    ChatApprovalResponse[]
+  >([]);
   const transport = useMemo(
     () => new DefaultChatTransport<ChatMessage>({
       api: "/api/chat",
-      prepareSendMessagesRequest: ({ messages }) => ({
-        body: { chatId, messages },
-      }),
+      prepareSendMessagesRequest: ({ messages }) => {
+        const latestMessage = messages.at(-1);
+        if (
+          approvalResponses.length > 0 &&
+          latestMessage?.role === "assistant"
+        ) {
+          return {
+            body: { chatId, approvalResponses },
+          };
+        }
+        return {
+          body: { chatId, ...(latestMessage ? { message: latestMessage } : {}) },
+        };
+      },
     }),
-    [chatId],
+    [approvalResponses, chatId],
   );
   const {
     messages,
@@ -91,6 +111,9 @@ export default function ChatComponent() {
     sendAutomaticallyWhen: lastAssistantMessageIsCompleteWithApprovalResponses,
     onError: (err) => {
       console.error("UI Stream disconnect:", err);
+    },
+    onFinish() {
+      setApprovalResponses([]);
     },
     onData(dataPart) {
       if (dataPart.type === "data-token-audit") {
@@ -173,6 +196,17 @@ export default function ChatComponent() {
     }
 
     try {
+      setApprovalResponses((current) => [
+        ...current.filter(
+          (response) => response.id !== approvalId,
+        ),
+        {
+          id: approvalId,
+          approved,
+          ...(reason ? { reason } : {}),
+          ...(editedInput !== undefined ? { input: editedInput } : {}),
+        },
+      ]);
       await addToolApprovalResponse({
         id: approvalId,
         approved,
@@ -180,6 +214,9 @@ export default function ChatComponent() {
       });
       setEditingApprovalId(null);
     } catch (approvalError) {
+      setApprovalResponses((current) =>
+        current.filter((response) => response.id !== approvalId),
+      );
       setRestoreError(
         approvalError instanceof Error
           ? approvalError.message

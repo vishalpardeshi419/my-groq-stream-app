@@ -9,7 +9,11 @@ import {
   searchNotes,
   searchRefundPolicy,
 } from "../lib/agent-tools";
-import { prepareSessionTransition } from "../lib/chat-session-store";
+import {
+  DuplicateChatRequestError,
+  prepareSessionTransition,
+  type ApprovalResponse,
+} from "../lib/chat-session-store";
 import { createChatTools } from "../lib/chat-tools";
 
 type ChaosTask = {
@@ -33,10 +37,6 @@ function createApprovalMessages(approved: boolean) {
     state: "approval-responded",
     approval: { id: "refund-approval", approved },
   };
-  const incomingMessages: UIMessage[] = [
-    { id: "assistant-1", role: "assistant", parts: [respondedPart] },
-  ];
-
   return {
     session: {
       messages: storedMessages,
@@ -52,60 +52,115 @@ function createApprovalMessages(approved: boolean) {
       runTokenCount: 120,
       status: "awaiting_approval" as const,
     },
-    incomingMessages,
+    approvalResponses: [
+      {
+        id: "refund-approval",
+        approved,
+        input: { orderId: "123", amount: 5_000 },
+      },
+    ] satisfies ApprovalResponse[],
+    respondedPart,
   };
 }
 
-test("matches stored history using its JSON-persisted representation", () => {
+test("appends only the validated latest message to the server-owned transcript", () => {
   const savedMessages: UIMessage[] = [
     {
       id: "user-1",
       role: "user",
       parts: [{ type: "text", text: "Hello" }],
     },
-  ];
-  const clientHistory = structuredClone(savedMessages);
-  Object.assign(clientHistory[0], { clientOnly: undefined });
-
-  const incomingMessages: UIMessage[] = [
-    ...clientHistory,
     {
-      id: "user-2",
-      role: "user",
-      parts: [{ type: "text", text: "Next question" }],
+      id: "assistant-1",
+      role: "assistant",
+      parts: [{ type: "text", text: "Hi there." }],
     },
   ];
+  const nextMessage: UIMessage = {
+    id: "user-2",
+    role: "user",
+    parts: [{ type: "text", text: "Next question" }],
+  };
 
-  assert.doesNotThrow(() =>
-    prepareSessionTransition(
-      {
-        messages: savedMessages,
-        pendingToolCalls: [],
-        stepCount: 1,
-        runTokenCount: 20,
-        status: "ready",
-      },
-      incomingMessages,
-      (_toolName, input) => input,
-    ),
+  const transition = prepareSessionTransition(
+    {
+      messages: savedMessages,
+      pendingToolCalls: [],
+      stepCount: 1,
+      runTokenCount: 20,
+      status: "ready",
+    },
+    { type: "message", message: nextMessage },
+    (_toolName, input) => input,
   );
+  assert.deepEqual(transition.messages, [...savedMessages, nextMessage]);
+  assert.equal(transition.stepCount, 0);
+  assert.equal(transition.runTokenCount, 0);
+});
 
-  const tamperedMessages = structuredClone(incomingMessages);
-  tamperedMessages[0].parts[0] = { type: "text", text: "Changed history" };
+test("rejects duplicate and conflicting message IDs without appending them", () => {
+  const savedMessage: UIMessage = {
+    id: "user-1",
+    role: "user",
+    parts: [{ type: "text", text: "Already saved" }],
+  };
+  const session = {
+    messages: [savedMessage],
+    pendingToolCalls: [],
+    stepCount: 1,
+    runTokenCount: 20,
+    status: "ready" as const,
+  };
+
   assert.throws(
     () =>
       prepareSessionTransition(
-        {
-          messages: savedMessages,
-          pendingToolCalls: [],
-          stepCount: 1,
-          runTokenCount: 20,
-          status: "ready",
-        },
-        tamperedMessages,
+        { ...session, status: "running" },
+        { type: "message", message: structuredClone(savedMessage) },
         (_toolName, input) => input,
       ),
-    /submitted chat history does not match/,
+    DuplicateChatRequestError,
+  );
+  assert.throws(
+    () =>
+      prepareSessionTransition(
+        session,
+        {
+          type: "message",
+          message: {
+            ...savedMessage,
+            parts: [{ type: "text", text: "Tampered retry" }],
+          },
+        },
+        (_toolName, input) => input,
+      ),
+    /message ID conflicts/,
+  );
+});
+
+test("applies only the identified pending approval response", () => {
+  const { session, approvalResponses, respondedPart } =
+    createApprovalMessages(true);
+  const transition = prepareSessionTransition(
+    session,
+    { type: "approval", approvalResponses },
+    (_toolName, input) => input,
+  );
+
+  assert.deepEqual(transition.messages[0].parts[0], respondedPart);
+  assert.equal(transition.stepCount, 2);
+  assert.equal(transition.runTokenCount, 120);
+  assert.throws(
+    () =>
+      prepareSessionTransition(
+        session,
+        {
+          type: "approval",
+          approvalResponses: [{ ...approvalResponses[0], id: "wrong-approval" }],
+        },
+        (_toolName, input) => input,
+      ),
+    /approval response does not match/,
   );
 });
 
@@ -203,10 +258,10 @@ test("ten Day 18-style tool and approval scenarios recover without stack traces"
     {
       name: "declined refund approval",
       run: async () => {
-        const { session, incomingMessages } = createApprovalMessages(false);
+        const { session, approvalResponses } = createApprovalMessages(false);
         return prepareSessionTransition(
           session,
-          incomingMessages,
+          { type: "approval", approvalResponses },
           (_toolName, input) => input,
         );
       },
@@ -214,10 +269,10 @@ test("ten Day 18-style tool and approval scenarios recover without stack traces"
     {
       name: "approved refund approval",
       run: async () => {
-        const { session, incomingMessages } = createApprovalMessages(true);
+        const { session, approvalResponses } = createApprovalMessages(true);
         return prepareSessionTransition(
           session,
-          incomingMessages,
+          { type: "approval", approvalResponses },
           (_toolName, input) => input,
         );
       },

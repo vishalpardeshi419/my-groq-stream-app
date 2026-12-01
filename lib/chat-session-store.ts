@@ -35,11 +35,29 @@ type SessionTransition = {
   runTokenCount: number;
 };
 
+export type ApprovalResponse = {
+  id: string;
+  approved: boolean;
+  reason?: string;
+  input?: unknown;
+};
+
+export type SessionTransitionRequest =
+  | { type: "message"; message: UIMessage }
+  | { type: "approval"; approvalResponses: ApprovalResponse[] };
+
 type ToolInputValidator = (toolName: string, input: unknown) => unknown;
 type ChatToolPart = Extract<
   UIMessage["parts"][number],
   { type: `tool-${string}` }
 >;
+
+export class DuplicateChatRequestError extends Error {
+  constructor() {
+    super("This chat request has already been accepted.");
+    this.name = "DuplicateChatRequestError";
+  }
+}
 
 function getPendingToolCalls(messages: UIMessage[]): PendingToolCall[] {
   const pending: PendingToolCall[] = [];
@@ -104,84 +122,93 @@ function findToolPart(
   }
 }
 
-function expectNewUserMessage(messages: UIMessage[]) {
-  if (
-    messages.length !== 1 ||
-    messages[0].role !== "user" ||
-    messages[0].parts.length === 0
-  ) {
+function expectUserMessage(message: UIMessage) {
+  if (message.role !== "user" || message.parts.length === 0) {
     throw new Error("A new chat must start with one user message.");
   }
 }
 
-export function prepareSessionTransition(
+function prepareMessageTransition(
+  session: Pick<ChatSession, "messages" | "stepCount" | "runTokenCount" | "status"> | null,
+  message: UIMessage,
+): SessionTransition {
+  expectUserMessage(message);
+
+  if (!session) {
+    return { messages: [message], stepCount: 0, runTokenCount: 0 };
+  }
+
+  const existingMessage = session.messages.find(
+    (savedMessage) => savedMessage.id === message.id,
+  );
+  if (existingMessage) {
+    if (isPersistedJsonEqual(existingMessage, message)) {
+      throw new DuplicateChatRequestError();
+    }
+    throw new Error("The message ID conflicts with saved chat history.");
+  }
+
+  if (session.status === "running") {
+    throw new Error("This chat session is already processing a request.");
+  }
+  if (session.status !== "ready") {
+    throw new Error("This chat session is not ready for a new message.");
+  }
+
+  return {
+    messages: [...session.messages, message],
+    stepCount: 0,
+    runTokenCount: 0,
+  };
+}
+
+function prepareApprovalTransition(
   session: Pick<
     ChatSession,
     "messages" | "pendingToolCalls" | "stepCount" | "runTokenCount" | "status"
   > | null,
-  incomingMessages: UIMessage[],
+  approvalResponses: ApprovalResponse[],
   validateToolInput: ToolInputValidator,
 ): SessionTransition {
-  if (!session) {
-    expectNewUserMessage(incomingMessages);
-    return { messages: incomingMessages, stepCount: 0, runTokenCount: 0 };
-  }
-
-  if (session.status === "ready") {
-    if (
-      incomingMessages.length !== session.messages.length + 1 ||
-      incomingMessages[incomingMessages.length - 1]?.role !== "user" ||
-      !isPersistedJsonEqual(
-        incomingMessages.slice(0, -1),
-        session.messages,
-      )
-    ) {
-      throw new Error("The submitted chat history does not match the saved session.");
-    }
-
-    return { messages: incomingMessages, stepCount: 0, runTokenCount: 0 };
-  }
-
   if (
+    !session ||
     session.status !== "awaiting_approval" ||
-    session.pendingToolCalls.length === 0 ||
-    incomingMessages.length !== session.messages.length
+    session.pendingToolCalls.length === 0
   ) {
-    throw new Error("This chat session is not ready for that request.");
+    throw new Error("This chat session is not waiting for tool approval.");
+  }
+  if (
+    approvalResponses.length !== session.pendingToolCalls.length ||
+    new Set(approvalResponses.map((response) => response.id)).size !==
+      approvalResponses.length
+  ) {
+    throw new Error("All pending actions need an approval decision.");
   }
 
   const expectedMessages = structuredClone(session.messages);
-  let respondedCount = 0;
-
   for (const pendingToolCall of session.pendingToolCalls) {
+    const response = approvalResponses.find(
+      (candidate) => candidate.id === pendingToolCall.approvalId,
+    );
     const storedPart = findToolPart(expectedMessages, pendingToolCall.toolCallId);
-    const incomingPart = findToolPart(incomingMessages, pendingToolCall.toolCallId);
     const storedApproval =
       storedPart && "approval" in storedPart.part
         ? storedPart.part.approval
         : undefined;
-    const incomingApproval =
-      incomingPart && "approval" in incomingPart.part
-        ? incomingPart.part.approval
-        : undefined;
 
     if (
+      !response ||
       !storedPart ||
-      !incomingPart ||
       storedPart.part.state !== "approval-requested" ||
       !storedApproval ||
-      storedApproval.id !== pendingToolCall.approvalId ||
-      incomingPart.part.state !== "approval-responded" ||
-      !incomingApproval ||
-      incomingApproval.id !== pendingToolCall.approvalId ||
-      typeof incomingApproval.approved !== "boolean"
+      storedApproval.id !== pendingToolCall.approvalId
     ) {
       throw new Error("The tool approval response does not match the pending action.");
     }
 
     const validatedInput = validateToolInput(
       pendingToolCall.toolName,
-      incomingPart.part.input,
+      response.input === undefined ? pendingToolCall.input : response.input,
     );
     const expectedPart = {
       ...storedPart.part,
@@ -189,28 +216,13 @@ export function prepareSessionTransition(
       state: "approval-responded" as const,
       approval: {
         ...storedApproval,
-        approved: incomingApproval.approved,
-        ...(incomingApproval.reason
-          ? { reason: incomingApproval.reason }
-          : {}),
+        approved: response.approved,
+        ...(response.reason ? { reason: response.reason } : {}),
       },
     };
 
-    if (!isPersistedJsonEqual(expectedPart, incomingPart.part)) {
-      throw new Error("The chat history contains changes beyond the approval decision.");
-    }
-
     expectedMessages[storedPart.messageIndex].parts[storedPart.partIndex] =
       expectedPart;
-    respondedCount += 1;
-  }
-
-  if (respondedCount !== session.pendingToolCalls.length) {
-    throw new Error("All pending actions need an approval decision before resuming.");
-  }
-
-  if (!isPersistedJsonEqual(expectedMessages, incomingMessages)) {
-    throw new Error("The chat history contains changes beyond the approval decision.");
   }
 
   return {
@@ -218,6 +230,23 @@ export function prepareSessionTransition(
     stepCount: session.stepCount,
     runTokenCount: session.runTokenCount,
   };
+}
+
+export function prepareSessionTransition(
+  session: Pick<
+    ChatSession,
+    "messages" | "pendingToolCalls" | "stepCount" | "runTokenCount" | "status"
+  > | null,
+  request: SessionTransitionRequest,
+  validateToolInput: ToolInputValidator,
+): SessionTransition {
+  return request.type === "message"
+    ? prepareMessageTransition(session, request.message)
+    : prepareApprovalTransition(
+        session,
+        request.approvalResponses,
+        validateToolInput,
+      );
 }
 
 function toChatSession(row: ChatSessionRow): ChatSession {
@@ -242,11 +271,12 @@ export async function getChatSession(chatId: string, userId: string | null) {
   return result.rows[0] ? toChatSession(result.rows[0]) : null;
 }
 
-export async function beginChatRun(
+export async function beginChatRun<T>(
   chatId: string,
   userId: string | null,
-  incomingMessages: UIMessage[],
+  request: SessionTransitionRequest,
   validateToolInput: ToolInputValidator,
+  validateTransition: (transition: SessionTransition) => Promise<T> | T,
 ) {
   const client = await getDatabasePool().connect();
 
@@ -262,9 +292,10 @@ export async function beginChatRun(
     const existing = result.rows[0] ? toChatSession(result.rows[0]) : null;
     const transition = prepareSessionTransition(
       existing,
-      incomingMessages,
+      request,
       validateToolInput,
     );
+    const validationResult = await validateTransition(transition);
 
     if (existing) {
       await client.query(
@@ -297,7 +328,7 @@ export async function beginChatRun(
     }
 
     await client.query("COMMIT");
-    return transition;
+    return { ...transition, validationResult };
   } catch (error) {
     await client.query("ROLLBACK");
     throw error;

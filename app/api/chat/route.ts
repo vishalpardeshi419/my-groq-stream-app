@@ -7,6 +7,7 @@ import {
   InvalidToolInputError,
   NoSuchToolError,
   toUIMessageStream,
+  type ModelMessage,
   type UIMessage,
 } from "ai";
 import { countTokens } from "gpt-tokenizer/model/gpt-oss-120b";
@@ -25,9 +26,11 @@ import {
 } from "@/lib/chat-tools";
 import {
   beginChatRun,
+  DuplicateChatRequestError,
   finishChatRun,
   getChatSession,
   prepareSessionTransition,
+  type SessionTransitionRequest,
 } from "@/lib/chat-session-store";
 import {
   getRunTokenTotal,
@@ -38,10 +41,9 @@ import {
   MAX_TOOL_STEPS,
 } from "@/lib/chat-tool-config";
 import {
-  compactToolResultHistory,
-  estimateInputTokens,
-  isWithinInputTokenBudget,
+  selectRecentContextWithinBudget,
   TOKEN_PREFLIGHT_SAFETY_MARGIN,
+  type TokenPreflightEstimate,
 } from "@/lib/token-preflight";
 import { SYSTEM_PROMPTS } from "@/lib/prompts";
 import {
@@ -58,10 +60,27 @@ export const maxDuration = 30; // Max execution time for serverless deployment
 
 const MAX_CONTEXT_TOKENS = 131_072;
 const MAX_CORRECTION_MESSAGE_CHARACTERS = 1_000;
-const chatRequestSchema = z.object({
-  chatId: z.string().uuid(),
-  messages: z.array(z.unknown()).min(1).max(100),
-});
+const approvalResponseSchema = z.object({
+  id: z.string().min(1).max(200),
+  approved: z.boolean(),
+  reason: z.string().max(1_000).optional(),
+  input: z.unknown().optional(),
+}).strict();
+const chatRequestSchema = z
+  .object({
+    chatId: z.string().uuid(),
+    message: z.unknown().optional(),
+    approvalResponses: z.array(approvalResponseSchema).min(1).max(10).optional(),
+  })
+  .strict()
+  .superRefine((request, context) => {
+    if ((request.message === undefined) === (request.approvalResponses === undefined)) {
+      context.addIssue({
+        code: "custom",
+        message: "Send one user message or tool approval responses.",
+      });
+    }
+  });
 const CHAT_SYSTEM_PROMPT = `${SYSTEM_PROMPTS.defaultAssistant}\n\n${CHAT_TOOL_INSTRUCTIONS}`;
 const DEFAULT_INPUT_TOKEN_BUDGET = 120_000;
 const configuredInputTokenBudget = Number(
@@ -76,6 +95,20 @@ const MAX_INPUT_TOKENS =
           TOKEN_PREFLIGHT_SAFETY_MARGIN,
       )
     : DEFAULT_INPUT_TOKEN_BUDGET;
+
+class InputTokenBudgetExceededError extends Error {
+  constructor(readonly estimate: TokenPreflightEstimate) {
+    super("Conversation exceeds the input token budget.");
+    this.name = "InputTokenBudgetExceededError";
+  }
+}
+
+class UnsupportedContextContentError extends Error {
+  constructor() {
+    super("Only text and tool messages are supported by token preflight.");
+    this.name = "UnsupportedContextContentError";
+  }
+}
 
 function logRequestMetrics(data: {
   requestId: string;
@@ -175,13 +208,16 @@ export async function POST(req: Request) {
   try {
     requestBody = await req.json();
   } catch {
-    return Response.json({ error: "Request body must be valid JSON." }, { status: 400 });
+    return Response.json(
+      { error: "Request body must be valid JSON." },
+      { status: 400 },
+    );
   }
 
   const parsedBody = chatRequestSchema.safeParse(requestBody);
   if (!parsedBody.success) {
     return Response.json(
-      { error: "A valid chatId and message history are required." },
+      { error: "A valid chatId and one chat request are required." },
       { status: 400 },
     );
   }
@@ -202,24 +238,48 @@ export async function POST(req: Request) {
     );
   }
 
-  let messages: UIMessage[];
-  try {
-    messages = await validateUIMessages<UIMessage>({
-      messages: parsedBody.data.messages,
-    });
-  } catch (error) {
+  let transitionRequest: SessionTransitionRequest;
+  if (parsedBody.data.message !== undefined) {
+    let messages: UIMessage[];
+    try {
+      messages = await validateUIMessages<UIMessage>({
+        messages: [parsedBody.data.message],
+      });
+    } catch (error) {
+      return Response.json(
+        {
+          error:
+            error instanceof Error
+              ? `Invalid chat message: ${error.message}`
+              : "Invalid chat message.",
+        },
+        { status: 400 },
+      );
+    }
+
+    if (messages.length !== 1) {
+      return Response.json(
+        { error: "Send exactly one user message." },
+        { status: 400 },
+      );
+    }
+    transitionRequest = { type: "message", message: messages[0] };
+  } else if (parsedBody.data.approvalResponses) {
+    transitionRequest = {
+      type: "approval",
+      approvalResponses: parsedBody.data.approvalResponses,
+    };
+  } else {
     return Response.json(
-      {
-        error:
-          error instanceof Error
-            ? `Invalid chat messages: ${error.message}`
-            : "Invalid chat messages.",
-      },
+      { error: "Send one user message or tool approval responses." },
       { status: 400 },
     );
   }
 
-  const latestMessage = messages.at(-1);
+  const latestMessage =
+    transitionRequest.type === "message"
+      ? transitionRequest.message
+      : undefined;
   const latestQuestion =
     latestMessage?.role === "user"
       ? latestMessage.parts
@@ -228,7 +288,33 @@ export async function POST(req: Request) {
           .join("\n")
           .trim()
       : "";
-  const documentMode = isJavaScriptQuestion(latestQuestion);
+  const documentMode =
+    transitionRequest.type === "message" &&
+    isJavaScriptQuestion(latestQuestion);
+  const requestId = randomUUID();
+  const startedAt = Date.now();
+  const requestedAt = new Date(startedAt).toISOString();
+
+  let session;
+  try {
+    session = await getChatSession(chatId, userId);
+    prepareSessionTransition(
+      session,
+      transitionRequest,
+      validateChatToolInput,
+    );
+  } catch (error) {
+    return Response.json(
+      {
+        error:
+          error instanceof Error
+            ? error.message
+            : "The saved chat session is not available.",
+      },
+      { status: 409 },
+    );
+  }
+
   let documentQuestion: string | null = null;
   let documentSystemPrompt: string | null = null;
   let documentSources: AnswerCitation[] = [];
@@ -240,7 +326,12 @@ export async function POST(req: Request) {
       );
     }
 
-    const parsedQuestion = z.string().trim().min(1).max(1_000).safeParse(latestQuestion);
+    const parsedQuestion = z
+      .string()
+      .trim()
+      .min(1)
+      .max(1_000)
+      .safeParse(latestQuestion);
     if (!parsedQuestion.success) {
       return Response.json(
         { error: "Ask a document question of up to 1,000 characters." },
@@ -273,25 +364,6 @@ export async function POST(req: Request) {
     }
   }
 
-  let session;
-  try {
-    session = await getChatSession(chatId, userId);
-    prepareSessionTransition(session, messages, validateChatToolInput);
-  } catch (error) {
-    return Response.json(
-      {
-        error:
-          error instanceof Error
-            ? error.message
-            : "The saved chat session is not available.",
-      },
-      { status: 409 },
-    );
-  }
-
-  const requestId = randomUUID();
-  const startedAt = Date.now();
-  const requestedAt = new Date(startedAt).toISOString();
   if (documentMode) {
     logStructuredEvent("chat.rag.context.prepared", {
       requestId,
@@ -300,77 +372,90 @@ export async function POST(req: Request) {
       retrievedChunkIds: documentSources.map((source) => source.chunkId),
     });
   }
+
   const documentQuestionText = documentQuestion ?? "";
-  const modelMessages = documentMode
-    ? [{ role: "user" as const, content: documentQuestionText }]
-    : await convertToModelMessages(messages);
-  const compactedHistory = compactToolResultHistory(modelMessages);
-  if (compactedHistory.compactedCount > 0) {
-    logStructuredEvent("agent.context.tool_results_compacted", {
-      requestId,
-      chatId,
-      compactedCount: compactedHistory.compactedCount,
-    });
-  }
-  const estimate = estimateInputTokens({
-    messages: compactedHistory.messages,
-    systemPrompt: documentSystemPrompt ?? CHAT_SYSTEM_PROMPT,
-    toolSchemas: documentMode ? [] : CHAT_TOOL_SCHEMAS,
-  });
-
-  if (estimate === null) {
-    logRequestMetrics({
-      requestId,
-      chatId,
-      requestedAt,
-      startedAt,
-      estimatedInputTokens: null,
-      status: "rejected",
-    });
-
-    return Response.json(
-      { error: "Only text and tool messages are supported by token preflight." },
-      { status: 400 },
-    );
-  }
-
-  const estimatedInputTokens = estimate.estimatedInputTokens;
-
-  if (!isWithinInputTokenBudget(estimatedInputTokens, MAX_INPUT_TOKENS)) {
-    logRequestMetrics({
-      requestId,
-      chatId,
-      requestedAt,
-      startedAt,
-      estimatedInputTokens,
-      messageTokens: estimate.messageTokens,
-      toolSchemaTokens: estimate.toolSchemaTokens,
-      safetyMarginTokens: estimate.safetyMarginTokens,
-      status: "rejected",
-    });
-
-    return Response.json(
-      {
-        error: "Conversation exceeds the input token budget.",
-        estimatedInputTokens,
-        messageTokens: estimate.messageTokens,
-        toolSchemaTokens: estimate.toolSchemaTokens,
-        safetyMarginTokens: estimate.safetyMarginTokens,
-        maxInputTokens: MAX_INPUT_TOKENS,
-      },
-      { status: 413 },
-    );
-  }
 
   let runState;
   try {
     runState = await beginChatRun(
       chatId,
       userId,
-      messages,
+      transitionRequest,
       validateChatToolInput,
+      async (transition) => {
+        const modelMessages: ModelMessage[] = documentMode
+          ? [{ role: "user", content: documentQuestionText }]
+          : await convertToModelMessages(transition.messages);
+        const selection = selectRecentContextWithinBudget({
+          messages: modelMessages,
+          systemPrompt: documentSystemPrompt ?? CHAT_SYSTEM_PROMPT,
+          toolSchemas: documentMode ? [] : CHAT_TOOL_SCHEMAS,
+          maxInputTokens: MAX_INPUT_TOKENS,
+        });
+
+        if (!selection.estimate) {
+          throw new UnsupportedContextContentError();
+        }
+        if (!selection.messages) {
+          throw new InputTokenBudgetExceededError(selection.estimate);
+        }
+
+        return {
+          messages: selection.messages,
+          estimate: selection.estimate,
+          droppedMessageCount: selection.droppedMessageCount,
+          compactedToolResultCount: selection.compactedToolResultCount,
+        };
+      },
     );
   } catch (error) {
+    if (error instanceof InputTokenBudgetExceededError) {
+      const { estimate } = error;
+      logRequestMetrics({
+        requestId,
+        chatId,
+        requestedAt,
+        startedAt,
+        estimatedInputTokens: estimate.estimatedInputTokens,
+        messageTokens: estimate.messageTokens,
+        toolSchemaTokens: estimate.toolSchemaTokens,
+        safetyMarginTokens: estimate.safetyMarginTokens,
+        status: "rejected",
+      });
+
+      return Response.json(
+        {
+          error: "The latest conversation turn exceeds the input token budget.",
+          estimatedInputTokens: estimate.estimatedInputTokens,
+          messageTokens: estimate.messageTokens,
+          toolSchemaTokens: estimate.toolSchemaTokens,
+          safetyMarginTokens: estimate.safetyMarginTokens,
+          maxInputTokens: MAX_INPUT_TOKENS,
+        },
+        { status: 413 },
+      );
+    }
+    if (error instanceof UnsupportedContextContentError) {
+      logRequestMetrics({
+        requestId,
+        chatId,
+        requestedAt,
+        startedAt,
+        estimatedInputTokens: null,
+        status: "rejected",
+      });
+      return Response.json(
+        { error: "Only text and tool messages are supported by token preflight." },
+        { status: 400 },
+      );
+    }
+    if (error instanceof DuplicateChatRequestError) {
+      return Response.json(
+        { error: error.message },
+        { status: 409 },
+      );
+    }
+
     logStructuredEvent("chat.session.persistence.error", {
       chatId,
       operation: "begin",
@@ -388,13 +473,24 @@ export async function POST(req: Request) {
   }
 
   const trustedMessages = runState.messages;
-  const convertedTrustedMessages = documentMode
-    ? []
-    : await convertToModelMessages(trustedMessages);
-  const trustedModelMessages =
-    documentMode
-      ? [{ role: "user" as const, content: documentQuestionText }]
-      : compactToolResultHistory(convertedTrustedMessages).messages;
+  const trustedModelMessages = runState.validationResult.messages;
+  const estimate = runState.validationResult.estimate;
+  const estimatedInputTokens = estimate.estimatedInputTokens;
+  if (runState.validationResult.compactedToolResultCount > 0) {
+    logStructuredEvent("agent.context.tool_results_compacted", {
+      requestId,
+      chatId,
+      compactedCount: runState.validationResult.compactedToolResultCount,
+    });
+  }
+  if (runState.validationResult.droppedMessageCount > 0) {
+    logStructuredEvent("chat.context.recent_turns_selected", {
+      requestId,
+      chatId,
+      droppedMessageCount: runState.validationResult.droppedMessageCount,
+      selectedMessageCount: trustedModelMessages.length,
+    });
+  }
   const tools = documentMode ? undefined : createChatTools(chatId, requestId);
   let completedSteps = runState.stepCount;
 

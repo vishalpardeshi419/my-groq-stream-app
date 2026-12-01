@@ -12,6 +12,7 @@ import {
   compactToolResultHistory,
   estimateInputTokens,
   isWithinInputTokenBudget,
+  selectRecentContextWithinBudget,
   TOKEN_PREFLIGHT_SAFETY_MARGIN,
 } from "../lib/token-preflight";
 
@@ -179,6 +180,38 @@ test("input budget includes exactly-at-limit requests and rejects overflow", () 
     isWithinInputTokenBudget(estimate.estimatedInputTokens, estimate.estimatedInputTokens - 1),
     false,
   );
+});
+
+test("recent-context selection drops old complete turns when they exceed budget", () => {
+  const latestMessage: ModelMessage = {
+    role: "user",
+    content: "Latest question?",
+  };
+  const messages: ModelMessage[] = [
+    { role: "user", content: "Old question ".repeat(300) },
+    { role: "assistant", content: "Old answer ".repeat(300) },
+    { role: "user", content: "Recent question?" },
+    { role: "assistant", content: "Recent answer." },
+    latestMessage,
+  ];
+  const latestEstimate = estimateInputTokens({
+    messages: [latestMessage],
+    systemPrompt,
+    toolSchemas,
+  });
+  assert.ok(latestEstimate);
+
+  const selected = selectRecentContextWithinBudget({
+    messages,
+    systemPrompt,
+    toolSchemas,
+    maxInputTokens: latestEstimate.estimatedInputTokens,
+  });
+
+  assert.ok(selected.messages);
+  assert.ok(selected.droppedMessageCount >= 2);
+  assert.deepEqual(selected.messages[0], latestMessage);
+  assert.equal(selected.estimate?.estimatedInputTokens, latestEstimate.estimatedInputTokens);
 });
 
 test("the shared stop condition allows at most eight model/tool steps", async () => {
