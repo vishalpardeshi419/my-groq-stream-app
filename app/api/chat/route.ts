@@ -49,12 +49,14 @@ import { SYSTEM_PROMPTS } from "@/lib/prompts";
 import {
   buildDocumentAnswerPrompt,
   getCitedDocumentAnswer,
+  mapAnswerCitations,
   NO_DOCUMENT_ANSWER,
   type AnswerCitation,
 } from "@/lib/rag/answer";
-import { embedQuery } from "@/lib/rag/embeddings";
-import { isJavaScriptQuestion } from "@/lib/rag/question-routing";
-import { searchDocumentChunks } from "@/lib/rag/store";
+import { retrieveGroundedQuestionWithTrace } from "@/lib/rag/grounded-retrieval";
+import { determineAnswerPath } from "@/lib/rag/grounding";
+import type { RetrievalTrace } from "@/lib/rag/retrieval-trace";
+import { cleanQuestionForRetrieval } from "@/lib/rag/experimental";
 
 export const maxDuration = 30; // Max execution time for serverless deployment
 
@@ -71,6 +73,7 @@ const chatRequestSchema = z
     chatId: z.string().uuid(),
     message: z.unknown().optional(),
     approvalResponses: z.array(approvalResponseSchema).min(1).max(10).optional(),
+    generalMode: z.boolean().optional(),
   })
   .strict()
   .superRefine((request, context) => {
@@ -82,6 +85,7 @@ const chatRequestSchema = z
     }
   });
 const CHAT_SYSTEM_PROMPT = `${SYSTEM_PROMPTS.defaultAssistant}\n\n${CHAT_TOOL_INSTRUCTIONS}`;
+const GENERAL_MODE_SYSTEM_PROMPT = `${CHAT_SYSTEM_PROMPT}\n\nThis answer is not based on document retrieval. Do not include document citations or numbered source markers.`;
 const DEFAULT_INPUT_TOKEN_BUDGET = 120_000;
 const configuredInputTokenBudget = Number(
   process.env.MAX_INPUT_TOKENS ?? DEFAULT_INPUT_TOKEN_BUDGET,
@@ -288,9 +292,8 @@ export async function POST(req: Request) {
           .join("\n")
           .trim()
       : "";
-  const documentMode =
-    transitionRequest.type === "message" &&
-    isJavaScriptQuestion(latestQuestion);
+  const generalMode = parsedBody.data.generalMode === true;
+  let documentMode = transitionRequest.type === "message";
   const requestId = randomUUID();
   const startedAt = Date.now();
   const requestedAt = new Date(startedAt).toISOString();
@@ -318,49 +321,89 @@ export async function POST(req: Request) {
   let documentQuestion: string | null = null;
   let documentSystemPrompt: string | null = null;
   let documentSources: AnswerCitation[] = [];
+  let documentRetrievalTrace: RetrievalTrace | undefined;
+  let documentChunks: Awaited<
+    ReturnType<typeof retrieveGroundedQuestionWithTrace>
+  >["chunks"] = [];
+  let documentCoverage: {
+    coveredSubQueries: string[];
+    uncoveredSubQueries: string[];
+  } = { coveredSubQueries: [], uncoveredSubQueries: [] };
+  let documentQueryDiagnostics:
+    | Awaited<ReturnType<typeof retrieveGroundedQuestionWithTrace>>["subQueryDiagnostics"]
+    | undefined;
+  let documentAbstain = false;
   if (documentMode) {
     if (!userId) {
-      return Response.json(
-        { error: "Sign in to ask questions about your JavaScript documents." },
-        { status: 401 },
-      );
-    }
+      if (generalMode) {
+        documentMode = false;
+      } else {
+        return Response.json(
+          { error: "Sign in to ask questions about your documents." },
+          { status: 401 },
+        );
+      }
+    } else {
+      const parsedQuestion = z
+        .string()
+        .trim()
+        .min(1)
+        .max(1_000)
+        .safeParse(latestQuestion);
+      if (!parsedQuestion.success) {
+        return Response.json(
+          { error: "Ask a document question of up to 1,000 characters." },
+          { status: 400 },
+        );
+      }
+      if (!cleanQuestionForRetrieval(parsedQuestion.data)) {
+        return Response.json(
+          { error: "Provide a non-empty document question." },
+          { status: 400 },
+        );
+      }
 
-    const parsedQuestion = z
-      .string()
-      .trim()
-      .min(1)
-      .max(1_000)
-      .safeParse(latestQuestion);
-    if (!parsedQuestion.success) {
-      return Response.json(
-        { error: "Ask a document question of up to 1,000 characters." },
-        { status: 400 },
-      );
-    }
-
-    documentQuestion = parsedQuestion.data;
-    const authenticatedUserId = userId;
-    try {
-      const embedding = await embedQuery(parsedQuestion.data);
-      const chunks = await searchDocumentChunks({
-        userId: authenticatedUserId,
-        embedding,
-        topK: 5,
-      });
-      const answerPrompt = buildDocumentAnswerPrompt(chunks);
-      documentSystemPrompt = answerPrompt.system;
-      documentSources = answerPrompt.sources;
-    } catch (error) {
-      logStructuredEvent("chat.rag.retrieval.failed", {
-        chatId,
-        userId,
-        errorType: error instanceof Error ? error.name : typeof error,
-      });
-      return Response.json(
-        { error: "Unable to retrieve your documents. Check server logs and retry." },
-        { status: 503 },
-      );
+      documentQuestion = parsedQuestion.data;
+      try {
+        const retrieval = await retrieveGroundedQuestionWithTrace({
+          userId,
+          query: parsedQuestion.data,
+          topK: 5,
+          requestId,
+          chatId,
+          signal: req.signal,
+        });
+        documentQuestion = retrieval.cleanedQuestion;
+        documentChunks = retrieval.chunks;
+        documentCoverage = {
+          coveredSubQueries: retrieval.coveredSubQueries,
+          uncoveredSubQueries: retrieval.uncoveredSubQueries,
+        };
+        documentQueryDiagnostics = retrieval.subQueryDiagnostics;
+        documentRetrievalTrace = retrieval.trace;
+        const answerPath = determineAnswerPath(
+          retrieval.coveredSubQueries.length,
+          generalMode,
+        );
+        documentAbstain = answerPath === "not-in-document";
+        if (answerPath === "general") {
+          documentMode = false;
+        } else if (answerPath === "document") {
+          const answerPrompt = retrieval.answerPrompt;
+          documentSystemPrompt = answerPrompt.system;
+          documentSources = answerPrompt.sources;
+        }
+      } catch (error) {
+        logStructuredEvent("chat.rag.retrieval.failed", {
+          chatId,
+          userId,
+          errorType: error instanceof Error ? error.name : typeof error,
+        });
+        return Response.json(
+          { error: "Unable to retrieve your documents. Check server logs and retry." },
+          { status: 503 },
+        );
+      }
     }
   }
 
@@ -370,6 +413,7 @@ export async function POST(req: Request) {
       chatId,
       retrievedChunkCount: documentSources.length,
       retrievedChunkIds: documentSources.map((source) => source.chunkId),
+      relevanceThresholdPassed: !documentAbstain,
     });
   }
 
@@ -388,7 +432,9 @@ export async function POST(req: Request) {
           : await convertToModelMessages(transition.messages);
         const selection = selectRecentContextWithinBudget({
           messages: modelMessages,
-          systemPrompt: documentSystemPrompt ?? CHAT_SYSTEM_PROMPT,
+          systemPrompt:
+            documentSystemPrompt ??
+            (generalMode ? GENERAL_MODE_SYSTEM_PROMPT : CHAT_SYSTEM_PROMPT),
           toolSchemas: documentMode ? [] : CHAT_TOOL_SCHEMAS,
           maxInputTokens: MAX_INPUT_TOKENS,
         });
@@ -501,6 +547,8 @@ export async function POST(req: Request) {
       let partialResponse = "";
       let documentAnswer = "";
       let documentCitations: AnswerCitation[] = [];
+      let documentInputTokens = 0;
+      let documentOutputTokens = 0;
       let metricsLogged = false;
       let tokenBudgetExceeded = false;
       let stepLimitExceeded = false;
@@ -572,11 +620,13 @@ export async function POST(req: Request) {
         });
       };
 
-      const result = streamLlm({
+      const result = documentAbstain ? null : streamLlm({
         requestId,
         chatId,
         estimatedInputTokens,
-        system: documentSystemPrompt ?? CHAT_SYSTEM_PROMPT,
+        system:
+          documentSystemPrompt ??
+          (generalMode ? GENERAL_MODE_SYSTEM_PROMPT : CHAT_SYSTEM_PROMPT),
         messages: trustedModelMessages,
         tools,
         toolCallConcurrency: 5,
@@ -698,22 +748,26 @@ export async function POST(req: Request) {
                   ? "\n\nI could not produce a valid tool call after two corrections. Please rephrase the request."
                   : "";
           if (documentMode) {
-            const mapped = getCitedDocumentAnswer(text, documentSources);
+            const mapped = mapAnswerCitations(text, documentSources);
             documentAnswer = mapped.answer;
             documentCitations = mapped.citations;
+            documentInputTokens = usage.inputTokens ?? 0;
+            documentOutputTokens = usage.outputTokens ?? 0;
           }
           if (runNotice) appendRunNotice(runNotice);
-          sendFinalMetrics(
-            runStopReason ? "failed" : "completed",
-            usage.inputTokens,
-            usage.outputTokens,
-          );
-          await saveMessageToDatabase({
-            chatId,
-            role: "assistant",
-            content: `${documentMode ? documentAnswer : text}${runNotice}`,
-            status: runStopReason ? "failed" : "completed",
-          });
+          if (!documentMode) {
+            sendFinalMetrics(
+              runStopReason ? "failed" : "completed",
+              usage.inputTokens,
+              usage.outputTokens,
+            );
+            await saveMessageToDatabase({
+              chatId,
+              role: "assistant",
+              content: `${text}${runNotice}`,
+              status: runStopReason ? "failed" : "completed",
+            });
+          }
         },
 
         async onAbort({ steps }) {
@@ -788,38 +842,130 @@ export async function POST(req: Request) {
         let bufferedText = "";
         writer.write({ type: "text-start", id: assistantMessageId });
         try {
-          for await (const textDelta of result.textStream) {
-            bufferedText += textDelta;
+          if (documentAbstain) {
+            documentAnswer = NO_DOCUMENT_ANSWER;
+            documentRetrievalTrace = documentRetrievalTrace
+              ? { ...documentRetrievalTrace, answerModelCalled: false }
+              : undefined;
+          } else if (result) {
+            for await (const textDelta of result.textStream) {
+              bufferedText += textDelta;
+            }
+
+            let mapped = mapAnswerCitations(bufferedText, documentSources);
+            if (mapped.citations.length === 0) {
+              logStructuredEvent("chat.rag.answer.citation_retry", {
+                requestId,
+                chatId,
+                reason: "document-answer-had-no-valid-citations",
+              });
+              const strictPrompt = buildDocumentAnswerPrompt(documentChunks, {
+                ...documentCoverage,
+                strictCitationRetry: true,
+              });
+              let retryText = "";
+              let retryInputTokens = 0;
+              let retryOutputTokens = 0;
+              const retryResult = streamLlm({
+                requestId: randomUUID(),
+                chatId,
+                estimatedInputTokens: countTokens(
+                  `${strictPrompt.system}\n${documentQuestionText}`,
+                ),
+                system: strictPrompt.system,
+                messages: [{ role: "user", content: documentQuestionText }],
+                abortSignal: runAbortSignal,
+                onFinish({ usage, steps }) {
+                  retryInputTokens = usage.inputTokens ?? 0;
+                  retryOutputTokens = usage.outputTokens ?? 0;
+                  completedRunTokens = getRunTokenTotal({
+                    steps,
+                    previousTokens: completedRunTokens,
+                  });
+                },
+              });
+              for await (const textDelta of retryResult.textStream) {
+                retryText += textDelta;
+              }
+              documentInputTokens += retryInputTokens;
+              documentOutputTokens += retryOutputTokens;
+              mapped = mapAnswerCitations(retryText, strictPrompt.sources);
+            }
+            documentCitations = mapped.citations;
+            documentAnswer =
+              mapped.citations.length > 0 ? mapped.answer : NO_DOCUMENT_ANSWER;
+          } else {
+            throw new Error("Document answer generation was not started.");
           }
 
-          const mapped = getCitedDocumentAnswer(
-            bufferedText,
-            documentSources,
+          sendFinalMetrics(
+            runStopReason ? "failed" : "completed",
+            documentInputTokens,
+            documentOutputTokens,
           );
-          const answer = documentAnswer || mapped.answer;
-          if (documentCitations.length === 0) {
-            documentCitations = mapped.citations;
-          }
-          const responseText = `${answer || NO_DOCUMENT_ANSWER}${runNotice}`;
+          await saveMessageToDatabase({
+            chatId,
+            role: "assistant",
+            content: `${documentAnswer || NO_DOCUMENT_ANSWER}${runNotice}`,
+            status: runStopReason ? "failed" : "completed",
+          });
+
+          const answerSource = {
+            mode: documentCitations.length > 0 ? "document" as const : "not-in-document" as const,
+            label:
+              documentCitations.length > 0
+                ? "Document sources are listed below."
+                : "No document source used.",
+          };
+          const queryDiagnosticsPart = documentQueryDiagnostics
+            ? [{
+                type: "data-document-query-diagnostics" as const,
+                data: documentQueryDiagnostics,
+              }]
+            : [];
           writer.write({
             type: "text-delta",
             id: assistantMessageId,
-            delta: responseText,
+            delta: `${documentAnswer || NO_DOCUMENT_ANSWER}${runNotice}`,
           });
-          writer.write({ type: "text-end", id: assistantMessageId });
+          writer.write({
+            type: "data-answer-source",
+            data: answerSource,
+          });
           if (documentCitations.length > 0) {
             writer.write({
               type: "data-document-citations",
               data: documentCitations,
             });
           }
+          if (documentQueryDiagnostics) {
+            writer.write({
+              type: "data-document-query-diagnostics",
+              data: documentQueryDiagnostics,
+            });
+          }
+          if (documentRetrievalTrace) {
+            writer.write({
+              type: "data-document-retrieval-trace",
+              data: documentRetrievalTrace,
+            });
+          }
+          writer.write({ type: "text-end", id: assistantMessageId });
 
           const assistantParts: UIMessage["parts"] = [
-            { type: "text", text: responseText },
+            { type: "text", text: `${documentAnswer || NO_DOCUMENT_ANSWER}${runNotice}` },
+            { type: "data-answer-source", data: answerSource },
+            ...queryDiagnosticsPart,
             ...(documentCitations.length > 0
               ? [{
                   type: "data-document-citations" as const,
                   data: documentCitations,
+                }]
+              : []),
+            ...(documentRetrievalTrace
+              ? [{
+                  type: "data-document-retrieval-trace" as const,
+                  data: documentRetrievalTrace,
                 }]
               : []),
           ];
@@ -863,6 +1009,56 @@ export async function POST(req: Request) {
         return;
       }
 
+      if (!result) {
+        throw new Error("Chat generation was not started.");
+      }
+
+      const generalSourcePart = generalMode
+        ? [{
+            type: "data-answer-source" as const,
+            data: {
+              mode: "general" as const,
+              label: "No document source used.",
+            },
+          }]
+        : [];
+      const generalDiagnosticsPart = generalMode && documentQueryDiagnostics
+        ? [{
+            type: "data-document-query-diagnostics" as const,
+            data: documentQueryDiagnostics,
+          }]
+        : [];
+      const generalTracePart = generalMode && documentRetrievalTrace
+        ? [{
+            type: "data-document-retrieval-trace" as const,
+            data: { ...documentRetrievalTrace, answerModelCalled: false },
+          }]
+        : [];
+      const generalMetadataParts = [
+        ...generalSourcePart,
+        ...generalDiagnosticsPart,
+        ...generalTracePart,
+      ];
+
+      if (generalSourcePart[0]) {
+        writer.write({
+          type: generalSourcePart[0].type,
+          data: generalSourcePart[0].data,
+        });
+      }
+      if (generalDiagnosticsPart[0]) {
+        writer.write({
+          type: generalDiagnosticsPart[0].type,
+          data: generalDiagnosticsPart[0].data,
+        });
+      }
+      if (generalTracePart[0]) {
+        writer.write({
+          type: generalTracePart[0].type,
+          data: generalTracePart[0].data,
+        });
+      }
+
       writer.merge(
         toUIMessageStream({
           stream: result.stream,
@@ -872,24 +1068,45 @@ export async function POST(req: Request) {
             "The assistant encountered an unexpected error. Any verified partial results remain above; please try again.",
           async onEnd({ messages: completedMessages }) {
             try {
-              const checkpointMessages =
+              let checkpointMessages = completedMessages;
+              if (generalMetadataParts.length > 0) {
+                checkpointMessages = completedMessages.map((message, index) => {
+                  if (
+                    index !== completedMessages.length - 1 ||
+                    message.role !== "assistant"
+                  ) {
+                    return message;
+                  }
+                  const parts = [...message.parts];
+                  for (const metadataPart of generalMetadataParts) {
+                    if (!parts.some((part) => part.type === metadataPart.type)) {
+                      parts.push(metadataPart);
+                    }
+                  }
+                  return {
+                    ...message,
+                    parts,
+                  };
+                });
+              }
+              const finalMessages =
                 runNoticeMessageId &&
-                !completedMessages.some(
+                !checkpointMessages.some(
                   (message) => message.id === runNoticeMessageId,
                 )
                   ? [
-                      ...completedMessages,
+                      ...checkpointMessages,
                       {
                         id: runNoticeMessageId,
                         role: "assistant" as const,
                         parts: [{ type: "text" as const, text: runNotice }],
                       },
                     ]
-                  : completedMessages;
+                  : checkpointMessages;
               await finishChatRun({
                 chatId,
                 userId,
-                messages: checkpointMessages,
+                messages: finalMessages,
                 stepCount: completedSteps,
                 runTokenCount: completedRunTokens,
               });

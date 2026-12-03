@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   getProviderFaultInjectorFromEnv,
+  getProviderRetryAfterMs,
   isTransientProviderError,
   runWithProviderFallback,
 } from "../lib/llm";
@@ -12,6 +13,23 @@ test("provider retry classification limits fallback to transient failures", () =
   assert.equal(isTransientProviderError({ code: "ETIMEDOUT" }), true);
   assert.equal(isTransientProviderError({ statusCode: 400 }), false);
   assert.equal(isTransientProviderError(new Error("invalid request")), false);
+});
+
+test("provider retry-after values accept headers and milliseconds", () => {
+  assert.equal(
+    getProviderRetryAfterMs(
+      { responseHeaders: { "Retry-After": "2" } },
+      0,
+    ),
+    2_000,
+  );
+  assert.equal(
+    getProviderRetryAfterMs(
+      { headers: { "retry-after-ms": "1250" } },
+      0,
+    ),
+    1_250,
+  );
 });
 
 test("provider chaos mode can deterministically inject an upstream 500", () => {
@@ -93,4 +111,38 @@ test("non-transient provider errors are not sent to fallback", async () => {
     error,
   );
   assert.equal(fallbackCalls, 0);
+});
+
+test("provider retries honor Retry-After and pace each attempted request", async () => {
+  const waits: number[] = [];
+  let primaryCalls = 0;
+  let beforeCallCount = 0;
+  const result = await runWithProviderFallback(
+    { prompt: "hello" },
+    async () => {
+      primaryCalls += 1;
+      if (primaryCalls === 1) {
+        throw Object.assign(new Error("rate limited"), {
+          statusCode: 429,
+          responseHeaders: { "retry-after": "2" },
+        });
+      }
+      return "recovered";
+    },
+    undefined,
+    () => {},
+    {
+      beforeCall: async () => {
+        beforeCallCount += 1;
+      },
+      sleep: async (milliseconds) => {
+        waits.push(milliseconds);
+      },
+    },
+  );
+
+  assert.equal(result, "recovered");
+  assert.equal(primaryCalls, 2);
+  assert.equal(beforeCallCount, 2);
+  assert.deepEqual(waits, [2_000]);
 });

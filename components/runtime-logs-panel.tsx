@@ -1,0 +1,318 @@
+"use client";
+
+import { useEffect, useState } from "react";
+import { ArrowLeft, RefreshCw, Search, Trash2, X } from "lucide-react";
+import type { RuntimeLogEntry } from "@/lib/runtime-logs";
+
+type RuntimeLogsPanelProps = {
+  isOpen?: boolean;
+  onClose?: () => void;
+};
+
+export function RuntimeLogsPanel({
+  isOpen = true,
+  onClose,
+}: RuntimeLogsPanelProps) {
+  const embedded = onClose !== undefined;
+  const [logs, setLogs] = useState<RuntimeLogEntry[]>([]);
+  const [search, setSearch] = useState("");
+  const [eventFilter, setEventFilter] = useState("all");
+  const [autoRefresh, setAutoRefresh] = useState(true);
+  const [refreshVersion, setRefreshVersion] = useState(0);
+  const [refreshing, setRefreshing] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!isOpen) return;
+
+    let active = true;
+
+    const refreshLogs = async () => {
+      setRefreshing(true);
+      try {
+        const response = await fetch("/api/logs", { cache: "no-store" });
+        if (!response.ok) {
+          throw new Error(
+            response.status === 404
+              ? "Runtime log viewing is available only in development."
+              : "Could not load runtime logs.",
+          );
+        }
+        const result: { logs: RuntimeLogEntry[] } = await response.json();
+        if (active) {
+          setLogs(result.logs);
+          setError(null);
+        }
+      } catch (loadError) {
+        if (active) {
+          setError(
+            loadError instanceof Error
+              ? loadError.message
+              : "Could not load runtime logs.",
+          );
+        }
+      } finally {
+        if (active) setRefreshing(false);
+      }
+    };
+
+    void refreshLogs();
+    const interval = autoRefresh
+      ? window.setInterval(() => void refreshLogs(), 3_000)
+      : undefined;
+
+    return () => {
+      active = false;
+      if (interval !== undefined) window.clearInterval(interval);
+    };
+  }, [autoRefresh, isOpen, refreshVersion]);
+
+  const events = Array.from(new Set(logs.map((entry) => entry.event))).sort();
+  const normalizedSearch = search.trim().toLowerCase();
+  const filteredLogs = logs.filter((entry) => {
+    if (eventFilter !== "all" && entry.event !== eventFilter) return false;
+    if (!normalizedSearch) return true;
+    return JSON.stringify(entry).toLowerCase().includes(normalizedSearch);
+  });
+
+  async function clearLogs() {
+    try {
+      const response = await fetch("/api/logs", { method: "DELETE" });
+      if (!response.ok) throw new Error("Could not clear runtime logs.");
+      setLogs([]);
+      setError(null);
+    } catch (clearError) {
+      setError(
+        clearError instanceof Error
+          ? clearError.message
+          : "Could not clear runtime logs.",
+      );
+    }
+  }
+
+  const borderClass = embedded
+    ? "border-slate-800"
+    : "border-black/10 dark:border-white/15";
+  const mutedTextClass = embedded
+    ? "text-slate-400"
+    : "text-foreground/60";
+  const controlClass = embedded
+    ? "border-slate-700 bg-slate-950 text-slate-100 focus:border-blue-500"
+    : "border-black/15 bg-transparent text-foreground focus:border-emerald-600 dark:border-white/20 dark:focus:border-emerald-400";
+  const iconButtonClass = embedded
+    ? "border-slate-700 hover:bg-slate-800"
+    : "border-black/15 hover:bg-black/5 dark:border-white/20 dark:hover:bg-white/5";
+  const clearButtonClass = embedded
+    ? "border-red-900/50 text-red-400"
+    : "border-red-600/30 text-red-700 dark:border-white/20 dark:text-red-400";
+  const errorClass = embedded
+    ? "border-red-900/70 bg-red-950/60 text-red-200"
+    : "border-red-600/30 bg-red-600/5 text-red-700 dark:text-red-300";
+  const PanelContainer = embedded ? "div" : "main";
+
+  return (
+    <PanelContainer
+      className={
+        embedded
+          ? "flex h-full min-h-0 flex-col bg-[#0d1119] text-slate-100"
+          : "mx-auto flex min-h-screen w-full max-w-6xl flex-col px-4 py-6 text-foreground sm:px-6 lg:px-8"
+      }
+    >
+      <header
+        className={`flex shrink-0 items-start justify-between gap-3 border-b pb-4 ${
+          embedded ? `border-slate-800 px-4 pt-4` : `pb-5 ${borderClass}`
+        }`}
+      >
+        <div className="min-w-0">
+          {!embedded && (
+            <a
+              href="/ui/root"
+              className={`mb-3 inline-flex items-center gap-2 text-sm ${mutedTextClass} hover:text-foreground`}
+            >
+              <ArrowLeft aria-hidden="true" className="h-4 w-4" />
+              Chat
+            </a>
+          )}
+          {embedded ? (
+            <h2 className="text-base font-semibold">Runtime logs</h2>
+          ) : (
+            <h1 className="text-2xl font-semibold">Runtime logs</h1>
+          )}
+          <p className={`mt-1 text-xs leading-relaxed ${mutedTextClass}`}>
+            Development session · latest 500 events · resets on server restart
+          </p>
+        </div>
+        {embedded ? (
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close runtime logs"
+            title="Close runtime logs"
+            className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-slate-700 text-slate-300 transition-colors hover:bg-slate-800 hover:text-white"
+          >
+            <X aria-hidden="true" className="h-4 w-4" />
+          </button>
+        ) : (
+          <div className="flex shrink-0 items-center gap-2 text-xs text-emerald-700 dark:text-emerald-400">
+            <span className="h-2 w-2 rounded-full bg-emerald-500" />
+            In-memory capture
+          </div>
+        )}
+      </header>
+
+      <section
+        aria-label="Log controls"
+        className={`flex shrink-0 flex-wrap items-center gap-2 border-b py-3 ${
+          embedded ? `px-4 ${borderClass}` : `gap-3 py-4 ${borderClass}`
+        }`}
+      >
+        <label className="relative min-w-0 flex-1 basis-full sm:basis-52">
+          <Search
+            aria-hidden="true"
+            className={`pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 ${mutedTextClass}`}
+          />
+          <input
+            type="search"
+            value={search}
+            onChange={(event) => setSearch(event.currentTarget.value)}
+            placeholder="Search events or request IDs"
+            aria-label="Search logs"
+            className={`h-10 w-full rounded-lg border bg-transparent pl-9 pr-3 text-sm outline-none ${controlClass}`}
+          />
+        </label>
+
+        <select
+          value={eventFilter}
+          onChange={(event) => setEventFilter(event.currentTarget.value)}
+          aria-label="Filter by event type"
+          className={`h-10 min-w-0 flex-1 rounded-lg border px-3 text-sm outline-none sm:min-w-40 ${controlClass}`}
+        >
+          <option value="all">All event types</option>
+          {events.map((event) => (
+            <option key={event} value={event}>
+              {event}
+            </option>
+          ))}
+        </select>
+
+        <label
+          className={`flex h-10 items-center gap-2 px-1 text-xs ${embedded ? "text-slate-300" : "text-foreground/75"}`}
+        >
+          <input
+            type="checkbox"
+            checked={autoRefresh}
+            onChange={(event) => setAutoRefresh(event.currentTarget.checked)}
+            className={embedded ? "accent-blue-500" : "accent-emerald-600"}
+          />
+          Auto-refresh
+        </label>
+
+        <button
+          type="button"
+          onClick={() => setRefreshVersion((version) => version + 1)}
+          aria-label="Refresh logs"
+          title="Refresh logs"
+          className={`inline-flex h-9 w-9 items-center justify-center rounded-lg border transition-colors ${iconButtonClass}`}
+        >
+          <RefreshCw
+            aria-hidden="true"
+            className={`h-4 w-4 ${refreshing ? "animate-spin" : ""}`}
+          />
+        </button>
+        <button
+          type="button"
+          onClick={clearLogs}
+          disabled={logs.length === 0}
+          aria-label="Clear logs"
+          title="Clear logs"
+          className={`inline-flex h-9 w-9 items-center justify-center rounded-lg border transition-colors hover:bg-red-500/10 disabled:cursor-not-allowed disabled:opacity-40 ${clearButtonClass}`}
+        >
+          <Trash2 aria-hidden="true" className="h-4 w-4" />
+        </button>
+      </section>
+
+      <div
+        className={`flex shrink-0 items-center justify-between gap-2 px-4 py-3 text-xs ${mutedTextClass}`}
+      >
+        <span>
+          {filteredLogs.length} shown · {logs.length} retained
+        </span>
+        <span className="hidden sm:inline">
+          Refreshes every 3 seconds
+        </span>
+      </div>
+
+      {error && (
+        <div
+          role="alert"
+          className={`mx-4 mb-3 rounded-lg border px-3 py-2 text-sm ${errorClass}`}
+        >
+          {error}
+        </div>
+      )}
+
+      <section
+        aria-label="Log events"
+        className={`chat-scroll min-h-0 flex-1 overflow-y-auto px-4 ${
+          embedded ? "divide-y divide-slate-800" : "divide-y divide-black/10 dark:divide-white/15"
+        }`}
+      >
+        {filteredLogs.length === 0 ? (
+          <div className="py-12 text-center">
+            <p className="text-sm font-medium">
+              {logs.length ? "No matching events" : "No runtime events yet"}
+            </p>
+            <p className={`mt-1 text-sm ${mutedTextClass}`}>
+              {logs.length
+                ? "Try changing the search or event filter."
+                : "Events will appear here as the app handles requests."}
+            </p>
+          </div>
+        ) : (
+          filteredLogs.map((entry) => (
+            <details key={entry.id} className="group py-3">
+              <summary className="flex cursor-pointer flex-wrap items-start gap-x-3 gap-y-2 text-xs">
+                <span className="min-w-0 flex-1">
+                  <span
+                    className={`block truncate font-mono text-[13px] ${
+                      embedded ? "text-slate-100" : "text-foreground"
+                    }`}
+                  >
+                    {entry.event}
+                  </span>
+                  <span className={`mt-1 block truncate font-mono ${mutedTextClass}`}>
+                    {typeof entry.requestId === "string"
+                      ? entry.requestId
+                      : entry.id}
+                  </span>
+                </span>
+                <span
+                  className={`flex max-w-full flex-wrap items-center justify-end gap-x-3 gap-y-1 text-right tabular-nums ${mutedTextClass}`}
+                >
+                  <time>{new Date(entry.timestamp).toLocaleString()}</time>
+                  <span>
+                    {typeof entry.status === "string" ? entry.status : "—"}
+                  </span>
+                  <span>
+                    {typeof entry.latencyMs === "number"
+                      ? `${entry.latencyMs} ms`
+                      : "—"}
+                  </span>
+                </span>
+              </summary>
+              <pre
+                className={`chat-scroll mt-3 max-h-96 overflow-auto rounded-lg border p-3 text-xs leading-5 ${
+                  embedded
+                    ? "border-slate-800 bg-slate-950 text-slate-300"
+                    : "border-black/10 bg-black/[.03] text-foreground/80 dark:border-white/15 dark:bg-white/[.04]"
+                }`}
+              >
+                {JSON.stringify(entry, null, 2)}
+              </pre>
+            </details>
+          ))
+        )}
+      </section>
+    </PanelContainer>
+  );
+}

@@ -22,7 +22,73 @@ type StreamLlmOptions = Omit<
   chatId: string;
   estimatedInputTokens: number;
   requestId: string;
+  beforeProviderRequest?: () => Promise<void>;
+  onProviderRetry?: (attempt: number, delayMs: number) => void;
 };
+
+function getHeaderValue(headers: unknown, name: string) {
+  if (!headers || typeof headers !== "object") return undefined;
+  const headerReader = headers as { get?: (key: string) => unknown };
+  if (typeof headerReader.get === "function") {
+    const value = headerReader.get(name);
+    if (typeof value === "string") return value;
+  }
+
+  const entry = Object.entries(headers).find(
+    ([key]) => key.toLowerCase() === name,
+  );
+  return typeof entry?.[1] === "string" ? entry[1] : undefined;
+}
+
+function parseRetryAfter(value: string | undefined, now: number) {
+  if (!value?.trim()) return undefined;
+  const numericValue = Number(value);
+  if (Number.isFinite(numericValue) && numericValue >= 0) {
+    return numericValue * 1_000;
+  }
+  const timestamp = Date.parse(value);
+  return Number.isFinite(timestamp) ? Math.max(0, timestamp - now) : undefined;
+}
+
+export function getProviderRetryAfterMs(
+  error: unknown,
+  now: number = Date.now(),
+) {
+  const visited = new Set<object>();
+  let current = error;
+  while (current && typeof current === "object" && !visited.has(current)) {
+    visited.add(current);
+    const candidate = current as {
+      responseHeaders?: unknown;
+      headers?: unknown;
+      response?: { headers?: unknown };
+      cause?: unknown;
+    };
+    const sources = [
+      candidate.responseHeaders,
+      candidate.headers,
+      candidate.response?.headers,
+    ];
+
+    for (const headers of sources) {
+      const retryAfterMs = getHeaderValue(headers, "retry-after-ms");
+      const parsedRetryAfterMs = retryAfterMs
+        ? Number(retryAfterMs)
+        : Number.NaN;
+      if (Number.isFinite(parsedRetryAfterMs) && parsedRetryAfterMs >= 0) {
+        return parsedRetryAfterMs;
+      }
+      const retryAfter = parseRetryAfter(
+        getHeaderValue(headers, "retry-after"),
+        now,
+      );
+      if (retryAfter !== undefined) return retryAfter;
+    }
+
+    current = candidate.cause;
+  }
+  return undefined;
+}
 
 export function isTransientProviderError(error: unknown) {
   if (!error || typeof error !== "object") return false;
@@ -80,15 +146,18 @@ export async function runWithProviderFallback<Params, Result>(
     maxRetries?: number;
     backoffBaseMs?: number;
     jitterMs?: number;
+    maxBackoffMs?: number;
     random?: () => number;
     sleep?: (milliseconds: number, signal?: AbortSignal) => Promise<void>;
     signal?: AbortSignal;
+    beforeCall?: () => Promise<void>;
     onRetry?: (error: unknown, attempt: number, delayMs: number) => void;
   } = {},
 ): Promise<Result> {
   const maxRetries = options.maxRetries ?? 2;
   const backoffBaseMs = options.backoffBaseMs ?? 500;
   const jitterMs = options.jitterMs ?? 250;
+  const maxBackoffMs = options.maxBackoffMs ?? 30_000;
   const random = options.random ?? Math.random;
   const wait =
     options.sleep ??
@@ -111,6 +180,7 @@ export async function runWithProviderFallback<Params, Result>(
 
   for (let attempt = 1; attempt <= maxRetries + 1; attempt += 1) {
     try {
+      await options.beforeCall?.();
       return await primaryCall(params);
     } catch (error) {
       if (
@@ -120,15 +190,21 @@ export async function runWithProviderFallback<Params, Result>(
         throw error;
       }
       if (attempt <= maxRetries) {
+        const retryAfterMs = getProviderRetryAfterMs(error);
         const delayMs =
-          backoffBaseMs * 2 ** (attempt - 1) +
-          Math.floor(random() * jitterMs);
+          retryAfterMs ??
+          Math.min(
+            maxBackoffMs,
+            backoffBaseMs * 2 ** (attempt - 1) +
+              Math.floor(random() * jitterMs),
+          );
         options.onRetry?.(error, attempt, delayMs);
         await wait(delayMs, options.signal);
         continue;
       }
       if (!fallbackCall) throw error;
       onFallback(error);
+      await options.beforeCall?.();
       return fallbackCall(params);
     }
   }
@@ -139,9 +215,13 @@ export async function runWithProviderFallback<Params, Result>(
 function createResilientModel({
   onPrimaryCall,
   onFallback,
+  beforeProviderRequest,
+  onProviderRetry,
 }: {
   onPrimaryCall: () => void;
   onFallback: (error: unknown) => void;
+  beforeProviderRequest?: () => Promise<void>;
+  onProviderRetry?: (attempt: number, delayMs: number) => void;
 }) {
   const primary = groq(MODEL_ID);
   const fallback = process.env.OPENAI_API_KEY
@@ -166,7 +246,9 @@ function createResilientModel({
           onFallback,
           {
             signal: params.abortSignal,
+            beforeCall: beforeProviderRequest,
             onRetry(error, attempt, delayMs) {
+              onProviderRetry?.(attempt, delayMs);
               logStructuredEvent("llm.provider.retry", {
                 provider: model.provider,
                 model: model.modelId,
@@ -235,6 +317,8 @@ export function streamLlm({
   onError,
   onFinish,
   onStepEnd,
+  beforeProviderRequest,
+  onProviderRetry,
   ...options
 }: StreamLlmOptions) {
   const startedAt = Date.now();
@@ -265,6 +349,8 @@ export function streamLlm({
         compatibleToolSchemasForwarded: true,
       });
     },
+    beforeProviderRequest,
+    onProviderRetry,
   });
 
   logStructuredEvent("llm.request.started", {
@@ -288,7 +374,7 @@ export function streamLlm({
     ...options,
     model,
     maxRetries: options.maxRetries ?? 0,
-    maxOutputTokens: LLM_MAX_OUTPUT_TOKENS,
+    maxOutputTokens: options.maxOutputTokens ?? LLM_MAX_OUTPUT_TOKENS,
     system,
     messages: messages ?? [],
     onChunk: async ({ chunk }) => {
