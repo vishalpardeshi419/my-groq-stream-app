@@ -15,6 +15,7 @@ const answerSchema = z.object({
 });
 
 export async function POST(request: Request) {
+  const startedAt = Date.now();
   let userId: string;
   try {
     const session = await auth.api.getSession({ headers: request.headers });
@@ -69,6 +70,7 @@ export async function POST(request: Request) {
 
   const requestId = randomUUID();
   let retrievalTrace: RetrievalTrace | undefined;
+  let answerModelCalled = false;
   try {
     const retrieval = await retrieveGroundedQuestionWithTrace({
       userId,
@@ -80,6 +82,17 @@ export async function POST(request: Request) {
     retrievalTrace = retrieval.trace;
 
     if (retrieval.chunks.length === 0) {
+      logStructuredEvent("rag.answer.completed", {
+        requestId,
+        originalQuestion: parsed.data.query,
+        cleanedQuestion: retrieval.cleanedQuestion,
+        intent: "document",
+        selectedMode: "not-in-document",
+        answerModelCalled: false,
+        citationCount: 0,
+        status: "completed",
+        latencyMs: Date.now() - startedAt,
+      });
       return Response.json({
         answer: NO_DOCUMENT_ANSWER,
         citations: [],
@@ -97,6 +110,7 @@ export async function POST(request: Request) {
       });
     }
 
+    answerModelCalled = true;
     const generated = await generateCitedDocumentAnswer({
       question: retrieval.cleanedQuestion,
       chunks: retrieval.chunks,
@@ -106,6 +120,18 @@ export async function POST(request: Request) {
       uncoveredSubQueries: retrieval.uncoveredSubQueries,
     });
 
+    logStructuredEvent("rag.answer.completed", {
+      requestId,
+      originalQuestion: parsed.data.query,
+      cleanedQuestion: retrieval.cleanedQuestion,
+      intent: "document",
+      selectedMode:
+        generated.citations.length > 0 ? "document" : "not-in-document",
+      answerModelCalled,
+      citationCount: generated.citations.length,
+      status: "completed",
+      latencyMs: Date.now() - startedAt,
+    });
     return Response.json({
       ...generated,
       answerPath:
@@ -126,10 +152,16 @@ export async function POST(request: Request) {
   } catch (error) {
     logStructuredEvent("rag.answer.failed", {
       requestId,
+      originalQuestion: parsed.data.query,
+      cleanedQuestion: cleanQuestionForRetrieval(parsed.data.query),
+      selectedMode: "error",
+      status: "failed",
+      latencyMs: Date.now() - startedAt,
       userId,
       errorType: error instanceof Error ? error.name : typeof error,
       errorMessage: error instanceof Error ? error.message : String(error),
       retrievalCompleted: retrievalTrace !== undefined,
+      answerModelCalled,
     });
     return Response.json(
       {

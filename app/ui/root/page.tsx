@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import {
   Check,
@@ -48,7 +48,7 @@ type DocumentCitation = {
 };
 
 type AnswerSourceInfo = {
-  mode: "document" | "not-in-document" | "general";
+  mode: "document" | "not-in-document" | "general" | "unverified" | "error";
   label: string;
 };
 
@@ -97,6 +97,23 @@ function partInput(part: ChatMessage["parts"][number]) {
   return isToolPart(part) && "input" in part ? part.input : undefined;
 }
 
+function hasVisibleAssistantContent(message: ChatMessage) {
+  return message.parts.some((part) => {
+    if (part.type === "text") return part.text.trim().length > 0;
+    if (part.type === "data-document-citations") return part.data.length > 0;
+    if (part.type === "data-document-query-diagnostics") {
+      return part.data.length > 0;
+    }
+    if (
+      part.type === "data-answer-source" ||
+      part.type === "data-document-retrieval-trace"
+    ) {
+      return true;
+    }
+    return isToolPart(part);
+  });
+}
+
 export default function ChatComponent() {
   const router = useRouter();
   const { data: authSession, isPending: isAuthPending } = authClient.useSession();
@@ -113,6 +130,8 @@ export default function ChatComponent() {
   const [approvalResponses, setApprovalResponses] = useState<
     ChatApprovalResponse[]
   >([]);
+  const chatScrollRef = useRef<HTMLDivElement>(null);
+  const shouldFollowChatRef = useRef(true);
   const transport = useMemo(
     () => new DefaultChatTransport<ChatMessage>({
       api: "/api/chat",
@@ -160,6 +179,18 @@ export default function ChatComponent() {
       }
     },
   });
+
+  useEffect(() => {
+    const scrollContainer = chatScrollRef.current;
+    if (!scrollContainer) return;
+    const isGenerating = status === "submitted" || status === "streaming";
+    if (!shouldFollowChatRef.current && !isGenerating) return;
+
+    const frame = window.requestAnimationFrame(() => {
+      scrollContainer.scrollTop = scrollContainer.scrollHeight;
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [auditMetrics, messages, status]);
 
   useEffect(() => {
     if (isAuthPending) return;
@@ -275,10 +306,10 @@ export default function ChatComponent() {
         />
       )}
       <main
-        className={`flex h-dvh min-w-0 flex-col gap-3 overflow-hidden px-4 pb-4 pt-3 text-slate-100 sm:px-6 ${
+        className={`flex h-dvh min-w-0 flex-col gap-1 overflow-hidden px-4 pb-4 pt-3 text-slate-100 sm:px-6 ${
           isLogsOpen
-            ? "w-full max-w-3xl flex-1"
-            : "mx-auto w-full max-w-3xl"
+            ? "w-full max-w-6xl flex-1"
+            : "mx-auto w-full max-w-6xl"
         }`}
       >
       <header className="shrink-0 border-b border-slate-800 pb-4 pt-2">
@@ -291,68 +322,98 @@ export default function ChatComponent() {
               Risky actions pause for your approval and resume from a saved chat.
             </p>
           </div>
-          <nav
-            aria-label="Primary navigation"
-            className="flex flex-wrap items-center gap-3 text-sm"
-          >
-          <button
-            type="button"
-            onClick={() => setIsLogsOpen((open) => !open)}
-            aria-controls="runtime-logs-drawer"
-            aria-expanded={isLogsOpen}
-            className="inline-flex h-9 items-center gap-2 rounded-lg border border-slate-700 px-3 text-slate-200 transition-colors hover:bg-slate-800"
-          >
-            <FileText aria-hidden="true" className="h-4 w-4" />
-            {isLogsOpen ? "Hide logs" : "Show logs"}
-          </button>
-          {authSession && (
-            <a
-              href="/documents"
-              className="text-slate-300 hover:text-white"
+          <div className="flex flex-col gap-3 sm:items-end">
+            <nav
+              aria-label="Primary navigation"
+              className="flex flex-wrap items-center gap-3 text-sm"
             >
-              Documents
-            </a>
-          )}
-          <div className="flex flex-wrap items-center gap-3 text-sm">
-            {isAuthPending ? (
-              <span className="text-xs text-slate-400" role="status">Checking session…</span>
-            ) : authSession ? (
-              <>
+              <button
+                type="button"
+                onClick={() => setIsLogsOpen((open) => !open)}
+                aria-controls="runtime-logs-drawer"
+                aria-expanded={isLogsOpen}
+                className="inline-flex h-9 items-center gap-2 rounded-lg border border-slate-700 px-3 text-slate-200 transition-colors hover:bg-slate-800"
+              >
+                <FileText aria-hidden="true" className="h-4 w-4" />
+                {isLogsOpen ? "Hide logs" : "Show logs"}
+              </button>
+              {authSession && (
                 <a
-                  href="/account/security"
+                  href="/documents"
                   className="text-slate-300 hover:text-white"
                 >
-                  Security
+                  Documents
                 </a>
-                <span className="hidden max-w-48 truncate text-xs text-slate-400 lg:inline">
-                  {authSession.user.email}
+              )}
+              <div className="flex flex-wrap items-center gap-3 text-sm">
+                {isAuthPending ? (
+                  <span className="text-xs text-slate-400" role="status">
+                    Checking session…
+                  </span>
+                ) : authSession ? (
+                  <>
+                    <a
+                      href="/account/security"
+                      className="text-slate-300 hover:text-white"
+                    >
+                      Security
+                    </a>
+
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        try {
+                          const result = await authClient.signOut();
+                          if (result.error) {
+                            setRestoreError("Unable to sign out. Please try again.");
+                            return;
+                          }
+                          router.replace("/login");
+                        } catch {
+                          setRestoreError("Unable to sign out. Please try again.");
+                        }
+                      }}
+                      className="text-slate-300 hover:text-white"
+                    >
+                      Sign out
+                    </button>
+                    <span className="hidden max-w-48 truncate rounded-lg border border-slate-700 bg-white p-2 text-xs text-slate-700 lg:inline">
+                      {authSession.user.name ?? authSession.user.email}
+                    </span>
+                  </>
+                ) : (
+                  <a href="/login" className="text-slate-300 hover:text-white">
+                    Sign in
+                  </a>
+                )}
+              </div>
+            </nav>
+            <div className="max-w-lg text-xs leading-relaxed text-slate-400 sm:text-right bg-blue-900/50 p-2 rounded-lg border border-slate-700">
+              <p>
+                {generalMode
+                  ? "Document answers take priority; general knowledge is used only when no relevant document chunk is found."
+                  : "Document-grounded mode is active. Unsupported questions receive an explicit abstention."}
+                {!authSession && !generalMode &&
+                  " Sign in to ask questions about your documents."}
+              </p>
+              <label className="mt-1 flex items-start gap-2 sm:justify-end">
+                <input
+                  type="checkbox"
+                  checked={generalMode}
+                  onChange={(event) =>
+                    setGeneralMode(event.currentTarget.checked)
+                  }
+                  disabled={isLoading || pendingApproval}
+                  aria-label="Allow a general-knowledge fallback when the document does not cover it"
+                  className="mt-0.5 accent-blue-500"
+                />
+                <span>
+                  Allow a general-knowledge fallback when the document does not
+                  cover it
                 </span>
-                <button
-                  type="button"
-                  onClick={async () => {
-                    try {
-                      const result = await authClient.signOut();
-                      if (result.error) {
-                        setRestoreError("Unable to sign out. Please try again.");
-                        return;
-                      }
-                      router.replace("/login");
-                    } catch {
-                      setRestoreError("Unable to sign out. Please try again.");
-                    }
-                  }}
-                  className="text-slate-300 hover:text-white"
-                >
-                  Sign out
-                </button>
-              </>
-            ) : (
-              <a href="/login" className="text-slate-300 hover:text-white">
-                Sign in
-              </a>
-            )}
+              </label>
+            </div>
           </div>
-          </nav>
         </div>
       </header>
 
@@ -380,7 +441,15 @@ export default function ChatComponent() {
         </section>
       )}
 
-      <div className="chat-scroll min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain py-2">
+      <div
+        ref={chatScrollRef}
+        onScroll={(event) => {
+          const element = event.currentTarget;
+          shouldFollowChatRef.current =
+            element.scrollHeight - element.scrollTop - element.clientHeight < 48;
+        }}
+        className="chat-scroll min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain py-2"
+      >
         {isRestoring && (
           <div
             className="inline-flex items-center gap-2 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-slate-300"
@@ -393,7 +462,13 @@ export default function ChatComponent() {
             Loading conversation
           </div>
         )}
-        {messages.map((message) => (
+        {messages
+          .filter(
+            (message) =>
+              message.role !== "assistant" ||
+              hasVisibleAssistantContent(message),
+          )
+          .map((message) => (
           <div
             key={message.id}
             className={`flex ${
@@ -430,7 +505,7 @@ export default function ChatComponent() {
                       aria-label="Document citations"
                     >
                       <h3 className="mb-1 font-semibold">Sources</h3>
-                      <ol className="space-y-1">
+                      <ul className="list-none space-y-1">
                         {part.data.map((citation) => (
                           <li key={`${citation.id}-${citation.chunkId}`}>
                             <span className="font-medium">[{citation.id}]</span>{" "}
@@ -441,7 +516,7 @@ export default function ChatComponent() {
                               ` · ${citation.sectionTitle}`}
                           </li>
                         ))}
-                      </ol>
+                      </ul>
                     </section>
                   );
                 }
@@ -671,7 +746,7 @@ export default function ChatComponent() {
               })}
             </div>
           </div>
-        ))}
+          ))}
 
         {isLoading && (
           <div className="flex justify-start">
@@ -704,28 +779,12 @@ export default function ChatComponent() {
           }
           setAuditMetrics(null);
           setRestoreError("");
+          shouldFollowChatRef.current = true;
           void sendMessage({ text });
           setInput("");
         }}
         className="shrink-0 border-t border-slate-800 pt-3"
       >
-        <p className="mb-2 text-xs leading-relaxed text-slate-400">
-          {generalMode
-            ? "Document answers take priority; general knowledge is used only when no relevant document chunk is found."
-            : "Document-grounded mode is active. Unsupported questions receive an explicit abstention."}
-          {!authSession && !generalMode &&
-            " Sign in to ask questions about your documents."}
-        </p>
-        <label className="mb-3 flex items-start gap-2 text-xs leading-relaxed text-slate-400">
-          <input
-            type="checkbox"
-            checked={generalMode}
-            onChange={(event) => setGeneralMode(event.currentTarget.checked)}
-            disabled={isLoading || pendingApproval}
-            className="mt-0.5 accent-blue-500"
-          />
-          Allow a general-knowledge fallback when the document does not cover it
-        </label>
         <div className="flex gap-2">
           <input
             value={input}

@@ -11,17 +11,24 @@ import {
   createEvaluationKeywordSearchLog,
   createEvaluationRetrievalTrace,
 } from "../lib/rag/evaluation-trace";
-import { mapAnswerCitations } from "../lib/rag/answer";
+import {
+  buildDocumentAnswerPrompt,
+  buildUnverifiedDocumentAnswer,
+  mapAnswerCitations,
+  NO_DOCUMENT_ANSWER,
+} from "../lib/rag/answer";
 import {
   createRetrievalLogDetails,
   createRetrievalTrace,
 } from "../lib/rag/retrieval-trace";
+import type { QuestionIntent } from "../lib/rag/experimental";
 import {
   determineAnswerPath,
   DOCUMENT_RELEVANCE_THRESHOLD,
   evaluateGroundedSubQueries,
   isDocumentRelevant,
   mergeGroundedChunks,
+  shouldUseGeneralFallback,
 } from "../lib/rag/grounding";
 
 type EvalChunk = {
@@ -42,12 +49,126 @@ function chunk(chunkId: string, content: string): EvalChunk {
 }
 
 test("grounding routes only on the named relevance threshold and explicit general mode", () => {
+  const docIntent: QuestionIntent = "document";
+  const generalIntent: QuestionIntent = "general";
+  const ambiguousIntent: QuestionIntent = "ambiguous";
+
   assert.equal(isDocumentRelevant(DOCUMENT_RELEVANCE_THRESHOLD), true);
   assert.equal(isDocumentRelevant(DOCUMENT_RELEVANCE_THRESHOLD - 0.001), false);
-  assert.equal(determineAnswerPath(1, false), "document");
-  assert.equal(determineAnswerPath(0, false), "not-in-document");
-  assert.equal(determineAnswerPath(0, true), "general");
-  assert.equal(determineAnswerPath(1, true), "document");
+  // Covered: document intent and ambiguous intent use documents; general intent stays general.
+  assert.equal(determineAnswerPath(1, docIntent, false), "document");
+  assert.equal(determineAnswerPath(1, generalIntent, false), "general");
+  assert.equal(determineAnswerPath(1, ambiguousIntent, true), "document");
+  // Not covered, document intent: never falls back to general
+  assert.equal(determineAnswerPath(0, docIntent, false), "not-in-document");
+  assert.equal(determineAnswerPath(0, docIntent, true), "not-in-document");
+  // Not covered, general intent: always general
+  assert.equal(determineAnswerPath(0, generalIntent, false), "general");
+  assert.equal(determineAnswerPath(0, generalIntent, true), "general");
+  // Not covered, ambiguous intent: general only when explicitly opted in
+  assert.equal(determineAnswerPath(0, ambiguousIntent, false), "not-in-document");
+  assert.equal(determineAnswerPath(0, ambiguousIntent, true), "general");
+  // shouldUseGeneralFallback: never for document intent
+  assert.equal(shouldUseGeneralFallback(docIntent, true, 0), false);
+  assert.equal(shouldUseGeneralFallback(docIntent, true, 1), false);
+  // general intent: fallback only when no citations
+  assert.equal(shouldUseGeneralFallback(generalIntent, true, 0), true);
+  assert.equal(shouldUseGeneralFallback(generalIntent, false, 0), false);
+  assert.equal(shouldUseGeneralFallback(generalIntent, true, 1), false);
+  // ambiguous intent: fallback only when opted in and no citations
+  assert.equal(shouldUseGeneralFallback(ambiguousIntent, true, 0), true);
+  assert.equal(shouldUseGeneralFallback(ambiguousIntent, false, 0), false);
+  assert.equal(shouldUseGeneralFallback(ambiguousIntent, true, 1), false);
+});
+
+test("citation retry failure keeps an available answer separate from retrieval abstention", () => {
+  const answer = buildUnverifiedDocumentAnswer(
+    "The this keyword refers to the current object.",
+  );
+
+  assert.match(answer ?? "", /^The this keyword refers to the current object\./);
+  assert.match(answer ?? "", /citations? .*verified|Citation verification failed/i);
+  assert.notEqual(answer, NO_DOCUMENT_ANSWER);
+  assert.equal(buildUnverifiedDocumentAnswer(NO_DOCUMENT_ANSWER), null);
+  assert.match(
+    buildUnverifiedDocumentAnswer("Answer", "rate-limit") ?? "",
+    /the service is busy, please try again shortly/i,
+  );
+});
+
+test("citation source list preserves non-consecutive IDs used in the answer", () => {
+  const sources = [1, 2, 3].map((id) => ({
+    id,
+    chunkId: `chunk-${id}`,
+    sourceFile: "js-intro.pdf",
+    pageNumber: id,
+    sectionTitle: null,
+  }));
+  const mapped = mapAnswerCitations(
+    "The first and third excerpts support this statement [1][3].",
+    sources,
+  );
+
+  assert.match(mapped.answer, /\[1\]\[3\]/);
+  assert.deepEqual(
+    mapped.citations.map(({ id }) => id),
+    [1, 3],
+  );
+  assert.deepEqual(
+    mapped.citations.map(({ id }) => `[${id}]`),
+    ["[1]", "[3]"],
+  );
+});
+
+test("partial coverage names the topic whose retrieval did not pass threshold", () => {
+  const evaluation = evaluateGroundedSubQueries(
+    [
+      {
+        query: "What does the ternary operator do?",
+        candidates: [{
+          chunk_id: "ternary",
+          page_number: 7,
+          similarity: 0.79,
+          hybrid_score: 0.032,
+          content: "The ternary operator selects between two expressions.",
+          source_file: "js-intro.pdf",
+          section_title: null,
+        }],
+      },
+      {
+        query: "How does hoisting work?",
+        candidates: [{
+          chunk_id: "hoisting-low-confidence",
+          page_number: 16,
+          similarity: DOCUMENT_RELEVANCE_THRESHOLD - 0.01,
+          hybrid_score: 0.02,
+          content: "Unrelated excerpt.",
+          source_file: "js-intro.pdf",
+          section_title: null,
+        }],
+      },
+    ],
+    5,
+  );
+  const prompt = buildDocumentAnswerPrompt(evaluation.chunks, {
+    coveredSubQueries: evaluation.coveredSubQueries,
+    uncoveredSubQueries: evaluation.uncoveredSubQueries,
+  });
+
+  assert.deepEqual(evaluation.coveredSubQueries, [
+    "What does the ternary operator do?",
+  ]);
+  assert.deepEqual(evaluation.uncoveredSubQueries, [
+    "How does hoisting work?",
+  ]);
+  assert.match(
+    prompt.system,
+    /"How does hoisting work\?": state exactly "The document doesn't cover hoisting\."/,
+  );
+  assert.doesNotMatch(
+    prompt.system,
+    /then clearly state "The document doesn't cover this\." for uncovered parts/,
+  );
 });
 
 test("merged retrieval deduplicates chunks and reserves a result for each covered sub-query", () => {
@@ -193,7 +314,7 @@ test("grounding fixtures cover the requested document and abstention questions",
 
   for (const scenario of scenarios) {
     const evaluated = evaluateGroundedSubQueries(scenario.groups, 5);
-    const path = determineAnswerPath(evaluated.coveredSubQueries.length, false);
+    const path = determineAnswerPath(evaluated.coveredSubQueries.length, "ambiguous", false);
     const pages = [...new Set(
       evaluated.chunks
         .map(({ page_number }) => page_number)

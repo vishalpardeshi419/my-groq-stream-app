@@ -300,7 +300,7 @@ export function DocumentWorkspace() {
                 <h3 className="text-xs font-semibold uppercase tracking-wide text-zinc-600 dark:text-zinc-400">
                   Sources
                 </h3>
-                <ol className="space-y-1 text-sm">
+                <ul className="list-none space-y-1 text-sm">
                   {answerResult.citations.map((citation) => (
                     <li key={citation.id}>
                       <span className="font-medium">[{citation.id}]</span>{" "}
@@ -310,7 +310,7 @@ export function DocumentWorkspace() {
                       {citation.sectionTitle && ` · ${citation.sectionTitle}`}
                     </li>
                   ))}
-                </ol>
+                </ul>
               </div>
             )}
             {answerResult.queryDiagnostics.subQueryResults.length > 0 && (

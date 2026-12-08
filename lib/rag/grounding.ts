@@ -1,3 +1,5 @@
+import type { QuestionIntent } from "./experimental";
+
 export const DOCUMENT_RELEVANCE_THRESHOLD = 0.55;
 
 export type GroundedRankedChunk = {
@@ -37,12 +39,38 @@ export function isDocumentRelevant(similarity: number) {
   return similarity >= DOCUMENT_RELEVANCE_THRESHOLD;
 }
 
+/**
+ * Determines the answer path based on user intent and retrieval coverage.
+ *
+ * Routing rules:
+ * - If the intent is "general", always use the general LLM path.
+ * - Otherwise, any sub-query that passes the relevance threshold uses documents.
+ * - If the intent is "document" or "ambiguous" and no sub-query passes,
+ *   return "not-in-document" (explicit abstention). Retrieval failure must
+ *   not be treated as proof the user wanted a general answer.
+ * - The generalMode checkbox only enables fallback for ambiguous questions;
+ *   it never overrides a "document" intent.
+ */
 export function determineAnswerPath(
   coveredSubQueryCount: number,
+  intent: QuestionIntent,
   generalModeEnabled: boolean,
+): "document" | "general" | "not-in-document" {
+  if (intent === "general") return "general";
+  if (coveredSubQueryCount > 0) return "document";
+  if (intent === "ambiguous" && generalModeEnabled) return "general";
+  return "not-in-document";
+}
+
+export function shouldUseGeneralFallback(
+  intent: QuestionIntent,
+  generalModeEnabled: boolean,
+  validCitationCount: number,
 ) {
-  if (coveredSubQueryCount > 0) return "document" as const;
-  return generalModeEnabled ? "general" as const : "not-in-document" as const;
+  // General fallback is only valid when the user explicitly opted into it
+  // (generalMode) and the intent is not a hard "document" request.
+  if (intent === "document") return false;
+  return generalModeEnabled && validCitationCount === 0;
 }
 
 function compareChunkScores<T extends GroundedRankedChunk>(

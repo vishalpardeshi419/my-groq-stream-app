@@ -9,7 +9,6 @@ import {
   planQuestionForRetrieval,
 } from "../lib/rag/experimental";
 import { generateCitedDocumentAnswer } from "../lib/rag/answer-generation";
-import { NO_DOCUMENT_ANSWER } from "../lib/rag/answer";
 
 test("query rewrite parser normalizes one bounded query line", () => {
   assert.equal(
@@ -192,9 +191,37 @@ test("document answer retries once when the first response has no valid citation
   assert.equal(generated.sourceLabel, "Document sources are listed below.");
 });
 
-test("document answer abstains after one citation retry still has no citation", async () => {
+test("document answer retries when one factual statement is uncited", async () => {
   let calls = 0;
   const generated = await generateCitedDocumentAnswer({
+    question: "What is a refund?",
+    requestId: "citation-completeness-retry",
+    chunks: [{
+      chunk_id: "returns",
+      source_file: "policy.pdf",
+      page_number: 4,
+      section_title: "Returns",
+      content: "Refunds are available within 30 days.",
+    }],
+    generate: async () => {
+      calls += 1;
+      return calls === 1
+        ? "Refunds are available within 30 days [1]. They are always immediate."
+        : "Refunds are available within 30 days [1].";
+    },
+  });
+
+  assert.equal(calls, 2);
+  assert.equal(
+    generated.answer,
+    "Refunds are available within 30 days [1].",
+  );
+  assert.equal(generated.citations.length, 1);
+});
+
+test("document answer fails citation verification after a retry still has uncited claims", async () => {
+  let calls = 0;
+  await assert.rejects(generateCitedDocumentAnswer({
     question: "What is a refund?",
     requestId: "citation-retry-fails",
     chunks: [{
@@ -208,12 +235,9 @@ test("document answer abstains after one citation retry still has no citation", 
       calls += 1;
       return "Refunds are available within 30 days.";
     },
-  });
+  }), /could not be verified with citations/);
 
   assert.equal(calls, 2);
-  assert.equal(generated.answer, NO_DOCUMENT_ANSWER);
-  assert.deepEqual(generated.citations, []);
-  assert.equal(generated.sourceLabel, "No document source used.");
 });
 
 test("rerank parser requires every candidate exactly once", () => {

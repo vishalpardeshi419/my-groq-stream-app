@@ -4,6 +4,7 @@ import {
 } from "./answer";
 import {
   planQuestionForRetrieval,
+  type QuestionIntent,
 } from "./experimental";
 import {
   DOCUMENT_RELEVANCE_THRESHOLD,
@@ -52,6 +53,7 @@ export async function retrieveGroundedQuestionWithTrace(input: {
   topK: number;
   requestId: string;
   chatId?: string;
+  intent?: QuestionIntent;
   signal?: AbortSignal;
 }) {
   const plan = await planQuestionForRetrieval(input.query, {
@@ -67,6 +69,7 @@ export async function retrieveGroundedQuestionWithTrace(input: {
     ...(input.chatId ? { chatId: input.chatId } : {}),
     originalQuestion: plan.originalQuestion,
     cleanedQuestion: plan.cleanedQuestion,
+    intent: input.intent ?? "ambiguous",
     ruleMatched: plan.ruleMatched,
     ruleReasons: plan.ruleReasons,
     decompositionAttempted: plan.decompositionAttempted,
@@ -146,6 +149,7 @@ export async function retrieveGroundedQuestionWithTrace(input: {
     requestId: input.requestId,
     ...(input.chatId ? { chatId: input.chatId } : {}),
     originalQuestion: plan.originalQuestion,
+    intent: input.intent ?? "ambiguous",
     relevanceThreshold: DOCUMENT_RELEVANCE_THRESHOLD,
     subQueries: evaluation.diagnostics,
     coveredSubQueries,
@@ -154,6 +158,7 @@ export async function retrieveGroundedQuestionWithTrace(input: {
   });
 
   return {
+    originalQuestion: plan.originalQuestion,
     cleanedQuestion: plan.cleanedQuestion,
     subQueries: plan.subQueries,
     decompositionAttempted: plan.decompositionAttempted,

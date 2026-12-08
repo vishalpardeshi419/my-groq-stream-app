@@ -9,6 +9,61 @@ type RuntimeLogsPanelProps = {
   onClose?: () => void;
 };
 
+function getDisplayStatus(entry: RuntimeLogEntry) {
+  const status =
+    typeof entry.status === "string" ? entry.status.toLowerCase() : "";
+
+  if (entry.event === "agent.step.completed") return "Agent completed";
+  if (
+    entry.event === "llm.response.completed" ||
+    (entry.event === "chat.message.persisted" &&
+      status === "completed" &&
+      entry.role === "assistant")
+  ) {
+    return "Chat completed";
+  }
+  if (
+    entry.event === "llm.request.started" ||
+    entry.event.endsWith(".started")
+  ) {
+    return entry.event.startsWith("agent.") ? "Agent in progress" : "Chat in progress";
+  }
+  if (typeof entry.status === "string" && entry.status.trim()) {
+    return entry.status;
+  }
+  if (entry.event.endsWith(".completed")) return "Completed";
+  if (entry.event.endsWith(".failed")) return "Failed";
+  if (entry.event.endsWith(".aborted")) return "Aborted";
+  return "—";
+}
+
+function getStatusBadgeClass(status: string, embedded: boolean) {
+  const normalizedStatus = status.toLowerCase();
+  const colors =
+    normalizedStatus.includes("completed") ||
+    ["success", "completed"].includes(normalizedStatus)
+    ? embedded
+      ? "bg-emerald-500/15 text-emerald-300"
+      : "bg-emerald-100 text-emerald-800"
+    : ["error", "failed", "rejected"].some((value) =>
+        normalizedStatus.includes(value),
+      )
+      ? embedded
+        ? "bg-red-500/15 text-red-300"
+        : "bg-red-100 text-red-800"
+      : ["in progress", "aborted"].some((value) =>
+          normalizedStatus.includes(value),
+        )
+        ? embedded
+          ? "bg-sky-500/15 text-sky-300"
+          : "bg-sky-100 text-sky-800"
+      : embedded
+        ? "bg-slate-800 text-slate-300"
+        : "bg-black/5 text-foreground/75";
+
+  return `rounded-full px-2 py-0.5 font-medium ${colors}`;
+}
+
 export function RuntimeLogsPanel({
   isOpen = true,
   onClose,
@@ -69,11 +124,16 @@ export function RuntimeLogsPanel({
 
   const events = Array.from(new Set(logs.map((entry) => entry.event))).sort();
   const normalizedSearch = search.trim().toLowerCase();
-  const filteredLogs = logs.filter((entry) => {
-    if (eventFilter !== "all" && entry.event !== eventFilter) return false;
-    if (!normalizedSearch) return true;
-    return JSON.stringify(entry).toLowerCase().includes(normalizedSearch);
-  });
+  const filteredLogs = logs
+    .filter((entry) => {
+      if (eventFilter !== "all" && entry.event !== eventFilter) return false;
+      if (!normalizedSearch) return true;
+      return JSON.stringify(entry).toLowerCase().includes(normalizedSearch);
+    })
+    .sort(
+      (left, right) =>
+        Date.parse(right.timestamp) - Date.parse(left.timestamp),
+    );
 
   async function clearLogs() {
     try {
@@ -290,8 +350,13 @@ export function RuntimeLogsPanel({
                   className={`flex max-w-full flex-wrap items-center justify-end gap-x-3 gap-y-1 text-right tabular-nums ${mutedTextClass}`}
                 >
                   <time>{new Date(entry.timestamp).toLocaleString()}</time>
-                  <span>
-                    {typeof entry.status === "string" ? entry.status : "—"}
+                  <span
+                    className={getStatusBadgeClass(
+                      getDisplayStatus(entry),
+                      embedded,
+                    )}
+                  >
+                    {getDisplayStatus(entry)}
                   </span>
                   <span>
                     {typeof entry.latencyMs === "number"

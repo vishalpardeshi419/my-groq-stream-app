@@ -22,12 +22,14 @@ the authentication/email values described below.
 ```env
 GROQ_API_KEY=your_groq_api_key
 OPENWEATHER_API_KEY=your_openweather_api_key
-# Optional. Enables cross-provider fallback after Groq transient failures.
+# Optional. Enables cross-provider fallback when Groq retries would exceed the request budget.
 OPENAI_API_KEY=your_openai_api_key
 # Optional. Defaults to gpt-4.1-mini when OPENAI_API_KEY is set.
 OPENAI_FALLBACK_MODEL=gpt-4.1-mini
 # Optional. Defaults to 120000 input tokens.
 MAX_INPUT_TOKENS=120000
+# Optional. Defaults to 7000 input tokens for Groq's 8000-token TPM tier.
+GROQ_MAX_INPUT_TOKENS=7000
 # Optional. Enables raw prompt and response logging; keep disabled in production by default.
 LLM_LOG_CONTENT=false
 # Required for document upload and search embeddings; keep server-side only.
@@ -159,11 +161,11 @@ four standalone sub-queries before retrieval. Each sub-query uses the existing
 hybrid search independently; results are deduplicated and merged, with one
 above-threshold chunk reserved for every covered sub-query. A cosine-similarity
 threshold of `0.55` determines document coverage. The answer model sees only
-the merged, relevant excerpts, must cite factual claims, and abstains for
+the merged, relevant excerpts, must cite factual claims, and identifies
 uncovered parts. Citation labels map back to source file, page, and section
-metadata; answers without valid citations are retried once with stricter
-instructions, then abstain. Retrieval and citations are scoped to the
-signed-in user's documents.
+metadata; answers with missing or invalid citations are retried once with
+stricter instructions and are not treated as verified if they still fail.
+Retrieval and citations are scoped to the signed-in user's documents.
 
 After a document-grounded answer, expand **How retrieval selected this answer**
 to inspect the original and search queries, vector candidates and cosine
@@ -172,8 +174,9 @@ and whether reranking was enabled. **Exact document context sent to Groq**
 shows the labeled excerpts placed in the system prompt. The
 `rag.retrieval.completed` server event logs candidate IDs, ranks, scores, and
 feature flags, but omits document content. `rag.question.plan` and
-`rag.question.retrieval` include the original question, decomposition decision
-and output, sub-queries, and their top scores for threshold tuning. If answer
+`rag.question.retrieval` include the original and cleaned question,
+decomposition decision and output, sub-queries, per-query coverage, and their
+top scores for threshold tuning. If answer
 generation fails after retrieval completes, the document workspace still shows
 this trace beside the error and provides a request ID; the server's
 `rag.answer.failed` event includes the internal error message for diagnosis.
@@ -278,9 +281,9 @@ extension.
 ## Chat behavior
 
 - The client uses AI SDK's UI message stream to receive Groq responses and transient request metrics.
-- Document-grounded mode is the default for new questions and requires sign-in. It retrieves each decomposed sub-query from only that account's documents and routes on the named `0.55` cosine-similarity threshold, not on the answer model's opinion. When no sub-query passes, the model is not called and the UI displays `The document doesn't cover this.`. The checkbox enables an explicitly labeled general-knowledge fallback only when retrieval finds no relevant chunks.
-- Document answers use only relevant merged excerpts, preserve partial coverage gaps, and are buffered until generation finishes. Citation labels map to the source file/page/section and are shown only for cited chunks. An answer with no valid citation is retried once with stricter instructions; if it still has no citation, the UI abstains. Every response displays document source information or `No document source used.` for the general or abstention path.
-- Questions are logged with the decomposition rule decision, model output when decomposition runs, sub-queries, and top retrieval scores. A single focused topic skips decomposition; compound or comparison questions make one decomposition call, capped at four sub-queries. The cleaned original question remains the answer-generation task; previous chat turns are not used as document evidence.
+- Document-grounded mode is the default for new questions and requires sign-in. It retrieves each decomposed sub-query from only that account's documents and routes on the named `0.55` cosine-similarity threshold, not on the answer model's opinion. A question classified as general knowledge bypasses document retrieval; ambiguous questions prefer retrieval. When no sub-query passes, the answer-generation model is not called and the UI explains that the uploaded document lacks enough information. The checkbox enables a general-knowledge fallback for ambiguous questions with no relevant chunks; explicit document questions never fall back.
+- Document answers use only relevant merged excerpts, preserve partial coverage gaps, and are buffered until generation finishes. Citation labels map to the source file/page/section and are shown only for cited chunks. Answers with missing or invalid factual citations are retried once with stricter instructions and are never silently presented as verified. Every response identifies whether it uses document sources or general knowledge.
+- Questions are logged with original and cleaned text, intent, route, decomposition decision, sub-queries, per-query top scores and coverage, final citation count, model-call status, and latency. A single focused topic skips decomposition; compound or comparison questions make one decomposition call, capped at four sub-queries. Malformed, unrelated, or excessive decomposition results fall back to the cleaned original question. Previous chat turns are not used as document evidence.
 - The chat client sends only the latest user message and chat ID. The API loads the
   server-owned transcript scoped to that chat's authenticated owner (or existing
   anonymous session), validates and appends the new message under a database row
@@ -297,14 +300,15 @@ extension.
 - The assistant gives a brief user-facing plan before tool work and adapts its next action to each result without exposing private chain-of-thought. Exact repeated tool calls are not re-executed; the prior result and a request to try another approach are returned to the model.
 - Tool calls have an 8-second timeout, at most two retries for explicitly retryable failures, exponential backoff with jitter, and a 2,048-token output cap. Retry, timeout, failure, and compaction decisions are logged as structured events. Refund execution is never automatically retried and remains behind the explicit approval gate.
 - The model naturally ends when the task is complete; execution also has an eight-step limit, a cumulative 200,000-token cap (including approval pauses), and a 25-second wall-clock limit. Limit stops preserve partial output and append a clear explanation.
-- Groq transient failures (429, 5xx, timeouts, and selected network errors) are retried twice with backoff and jitter. If `OPENAI_API_KEY` is configured, persistent transient errors fall back to the configured OpenAI model using the same normalized messages and tool schemas. Without that key, the request returns a sanitized error rather than provider internals.
+- Groq transient failures (429, 5xx, timeouts, and selected network errors) are retried twice with backoff and jitter when the delay fits the remaining request budget. An over-budget 429 fails fast with the service-busy message even when a fallback model is configured; the retry-after value and decision are logged. Other over-budget transient failures may use the configured OpenAI fallback.
+- General-mode completions use the model's final text when available. Empty responses never leave a source label without answer text: live-information questions receive a clear inability-to-provide-live-data reply, while other empty responses receive a service error. Provider failures preserve their service error.
 - Invalid tool names and arguments are converted into a bounded correction result. The model gets at most two correction attempts; the second correction tells it to stop and explain the issue.
 - Chat history, pending approvals, step counts, and cumulative run-token totals persist in the PostgreSQL `chat_agent_sessions` table. `DATABASE_URL` is required in production; development defaults to the local `rag_db` database. A separate lifecycle hook logs completed or cancelled assistant responses but does not write a second message table.
 
 ## Token auditing
 
 - Before sending a request, the API route estimates input usage from the system prompt, text/reasoning/tool history, serialized tool schemas, and a 1,024-token safety reserve using the `gpt-oss-120b` tokenizer. Provider-reported usage remains authoritative.
-- When history exceeds the budget, the route drops the oldest complete user turns until the most recent context fits. The full transcript remains stored; only the recent suffix is sent to the model. If the latest turn alone exceeds `MAX_INPUT_TOKENS`, it is rejected with HTTP 413. The configured value is capped to leave room within the model context window for the response.
+- The effective request budget is the lowest of `MAX_INPUT_TOKENS`, `GROQ_MAX_INPUT_TOKENS` (default 7,000 to leave room under an 8,000-token Groq TPM tier), and the model context-window limit. When history exceeds the budget, the route drops the oldest complete user turns until the most recent context fits. The full transcript remains stored; only the recent suffix is sent to the model. If the latest turn alone exceeds the effective budget, it is rejected with HTTP 413.
 - Responses are limited to 4096 output tokens.
 - Tool results are capped before entering the model context. Older tool results are compacted while the most recent four messages are retained.
 - Older turns are not summarized yet, and long-term user memory is not implemented. Those remain separate future features rather than being mixed into chat-session history.

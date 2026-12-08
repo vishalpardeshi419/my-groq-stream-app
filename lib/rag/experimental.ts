@@ -8,6 +8,38 @@ type RerankableChunk = {
   content: string;
 };
 
+export type QuestionIntent = "document" | "general" | "ambiguous";
+
+export function classifyQuestionIntent(question: string): {
+  intent: QuestionIntent;
+  reason: "document-reference" | "explicit-general" | "unrelated-general" | "ambiguous";
+} {
+  const normalized = cleanQuestionForRetrieval(question);
+  if (
+    /\b(?:uploaded|attached|provided)\s+(?:document|file|pdf)\b|\b(?:in|from|according to)\s+(?:the\s+)?(?:document|pdf|file)\b/i.test(
+      normalized,
+    )
+  ) {
+    return { intent: "document", reason: "document-reference" };
+  }
+  if (
+    /\b(?:general knowledge|outside (?:the )?document|without (?:using|the) (?:the )?document|ignore (?:the )?document)\b/i.test(
+      normalized,
+    )
+  ) {
+    return { intent: "general", reason: "explicit-general" };
+  }
+  if (
+    /^(?:(?:what(?:'s| is)?\s+)?(?:the\s+)?(?:weather|forecast)\b|(?:what(?:'s| is the )?(?:current )?time\b)|(?:what is|who is) the (?:capital|president|population) of\b)/i.test(
+      normalized,
+    )
+  ) {
+    return { intent: "general", reason: "unrelated-general" };
+  }
+
+  return { intent: "ambiguous", reason: "ambiguous" };
+}
+
 const rerankResponseSchema = z.object({
   ranking: z.array(z.string()).min(1),
 }).strict();
@@ -129,6 +161,47 @@ export function parseQuestionDecomposition(output: string) {
   return { needsSplit: parsed.data.needs_split, subQueries };
 }
 
+const DECOMPOSITION_STOP_WORDS = new Set([
+  "a", "about", "after", "also", "an", "and", "are", "as", "at", "be",
+  "because", "before", "between", "but", "by", "can", "could", "describe",
+  "did", "do", "does", "during", "explain", "for", "from", "how", "if", "in",
+  "into", "is", "it", "its", "may", "might", "of", "on", "or", "should",
+  "that", "the", "their", "then", "there", "these", "they", "those",
+  "to", "under", "was", "what", "when", "where", "which", "who", "why",
+  "will", "with", "would",
+]);
+
+function getQuestionAnchors(question: string) {
+  return new Set(
+    (question.match(/[\p{L}\p{N}_$]+/gu) ?? [])
+      .map((token) => token.toLowerCase())
+      .filter(
+        (token) =>
+          token.length >= 3 && !DECOMPOSITION_STOP_WORDS.has(token),
+      )
+      .map((token) =>
+        token
+          .replace(/s$/, "")
+          .replace(/ion$/, "")
+          .replace(/ing$/, "")
+          .replace(/ed$/, ""),
+      ),
+  );
+}
+
+function validateSubQueryRelevance(question: string, subQueries: string[]) {
+  const anchors = getQuestionAnchors(question);
+  if (anchors.size === 0) return;
+
+  const unrelated = subQueries.some((subQuery) => {
+    const subQueryAnchors = getQuestionAnchors(subQuery);
+    return ![...subQueryAnchors].some((anchor) => anchors.has(anchor));
+  });
+  if (unrelated) {
+    throw new Error("The question decomposer returned irrelevant sub-queries.");
+  }
+}
+
 export type QuestionPlan = {
   originalQuestion: string;
   cleanedQuestion: string;
@@ -197,6 +270,7 @@ export async function planQuestionForRetrieval(
         );
     llmOutput = output;
     const parsed = parseQuestionDecomposition(output);
+    validateSubQueryRelevance(cleanedQuestion, parsed.subQueries);
     return {
       ...basePlan,
       decompositionAttempted: true,

@@ -7,6 +7,7 @@ import type { ChatMessage } from "gpt-tokenizer/functionCalling";
 
 export const TOKEN_PREFLIGHT_SAFETY_MARGIN = 1_024;
 export const MAX_TOOL_RESULT_HISTORY_TOKENS = 1_024;
+export const DEFAULT_GROQ_INPUT_TOKEN_BUDGET = 7_000;
 
 export type TokenPreflightEstimate = {
   estimatedInputTokens: number;

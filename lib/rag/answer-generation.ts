@@ -2,6 +2,8 @@ import { countTokens } from "gpt-tokenizer/model/gpt-oss-120b";
 import { logStructuredEvent, streamLlm } from "@/lib/llm";
 import {
   buildDocumentAnswerPrompt,
+  CitationVerificationError,
+  hasUncitedFactualStatements,
   mapAnswerCitations,
   NO_DOCUMENT_ANSWER,
 } from "./answer";
@@ -59,7 +61,10 @@ export async function generateCitedDocumentAnswer(input: {
   let mapped = mapAnswerCitations(firstAnswer, prompt.sources);
   let retriedForCitations = false;
 
-  if (mapped.citations.length === 0) {
+  if (
+    mapped.citations.length === 0 ||
+    hasUncitedFactualStatements(mapped.answer)
+  ) {
     retriedForCitations = true;
     logStructuredEvent("rag.answer.citation_retry", {
       requestId: input.requestId,
@@ -76,6 +81,14 @@ export async function generateCitedDocumentAnswer(input: {
       signal: input.signal,
     });
     mapped = mapAnswerCitations(retryAnswer, strictPrompt.sources);
+  }
+
+  if (
+    hasUncitedFactualStatements(mapped.answer) ||
+    (mapped.citations.length === 0 &&
+      mapped.answer !== NO_DOCUMENT_ANSWER)
+  ) {
+    throw new CitationVerificationError();
   }
 
   return {
