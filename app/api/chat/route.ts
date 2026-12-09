@@ -31,6 +31,8 @@ import {
 } from "@/lib/chat-tools";
 import {
   beginChatRun,
+  ChatSessionRunningError,
+  deleteChatSession,
   DuplicateChatRequestError,
   finishChatRun,
   getChatSession,
@@ -244,6 +246,59 @@ export async function GET(req: Request) {
     });
     return Response.json(
       { error: "Unable to load the saved chat session." },
+      { status: 500 },
+    );
+  }
+}
+
+export async function DELETE(req: Request) {
+  const chatIdResult = z.string().uuid().safeParse(
+    new URL(req.url).searchParams.get("chatId"),
+  );
+  if (!chatIdResult.success) {
+    return Response.json(
+      { error: "A valid chatId is required." },
+      { status: 400 },
+    );
+  }
+
+  let userId: string | null;
+  try {
+    const authSession = await auth.api.getSession({ headers: req.headers });
+    userId = authSession?.user.id ?? null;
+  } catch (error) {
+    logStructuredEvent("chat.session.authentication.error", {
+      chatId: chatIdResult.data,
+      operation: "delete",
+      errorType: error instanceof Error ? error.name : typeof error,
+    });
+    return Response.json(
+      { error: "Unable to verify the current session." },
+      { status: 500 },
+    );
+  }
+
+  try {
+    await deleteChatSession(chatIdResult.data, userId);
+    logStructuredEvent("chat.session.deleted", {
+      chatId: chatIdResult.data,
+    });
+    return Response.json({ ok: true });
+  } catch (error) {
+    if (error instanceof ChatSessionRunningError) {
+      return Response.json(
+        { error: error.message },
+        { status: 409 },
+      );
+    }
+
+    logStructuredEvent("chat.session.persistence.error", {
+      chatId: chatIdResult.data,
+      operation: "delete",
+      errorType: error instanceof Error ? error.name : typeof error,
+    });
+    return Response.json(
+      { error: "Unable to delete the saved conversation." },
       { status: 500 },
     );
   }
@@ -635,7 +690,10 @@ export async function POST(req: Request) {
       maxInputTokens: MAX_INPUT_TOKENS,
     });
   }
-  const tools = documentMode ? undefined : createChatTools(chatId, requestId);
+  const tools = documentMode
+    ? undefined
+    : createChatTools(chatId, requestId, { userId });
+  let usedDocumentSearchSources = false;
   let completedSteps = runState.stepCount;
 
   const stream = createUIMessageStream({
@@ -927,6 +985,23 @@ export async function POST(req: Request) {
               toolName: chunk.toolName,
               output: chunk.output,
             });
+            if (
+              chunk.toolName === "search_docs" &&
+              chunk.output !== null &&
+              typeof chunk.output === "object" &&
+              "ok" in chunk.output &&
+              chunk.output.ok === true &&
+              "results" in chunk.output &&
+              Array.isArray(chunk.output.results) &&
+              chunk.output.results.some(
+                (source: unknown) =>
+                  source !== null &&
+                  typeof source === "object" &&
+                  "source_id" in source,
+              )
+            ) {
+              usedDocumentSearchSources = true;
+            }
           }
         },
 
@@ -1654,8 +1729,9 @@ export async function POST(req: Request) {
             type: "data-answer-source" as const,
             data: {
               mode: "general" as const,
-              label:
-                "No document source used; this answer may use general knowledge or verified tools.",
+              label: usedDocumentSearchSources
+                ? "Document sources retrieved by search_docs are shown in its tool results; this answer may also use general knowledge."
+                : "No document source used; this answer may use general knowledge or verified tools.",
             },
           }]
         : [];

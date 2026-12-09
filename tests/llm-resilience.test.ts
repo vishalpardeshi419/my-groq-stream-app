@@ -70,6 +70,76 @@ test("provider chaos mode can deterministically inject an upstream 500", () => {
   assert.equal(disabled, undefined);
 });
 
+test("provider chaos mode injects a long Retry-After 429 and fails fast", async () => {
+  const injectFault = getProviderFaultInjectorFromEnv(
+    {
+      LLM_FAULT_MODE: "rate-limit-long",
+      LLM_FAULT_RATE: "1",
+      LLM_FAULT_RETRY_AFTER_MS: "60000",
+    },
+    () => 0,
+  );
+  assert.ok(injectFault);
+  const providerError = injectFault();
+  assert.ok(providerError instanceof Error);
+  assert.equal(getProviderRetryAfterMs(providerError), 60_000);
+
+  const waits: number[] = [];
+  await assert.rejects(
+    runWithProviderFallback(
+      { prompt: "test" },
+      async () => {
+        throw providerError;
+      },
+      undefined,
+      () => {},
+      {
+        retryBudgetMs: 1_000,
+        sleep: async (milliseconds) => {
+          waits.push(milliseconds);
+        },
+      },
+    ),
+    (error: unknown) =>
+      error instanceof ProviderRateLimitError &&
+      error.retryAfterMs === 60_000 &&
+      error.remainingBudgetMs <= 1_000,
+  );
+  assert.deepEqual(waits, []);
+});
+
+test("injected provider 500 recovers through the configured fallback", async () => {
+  const injectFault = getProviderFaultInjectorFromEnv(
+    { LLM_FAULT_MODE: "http-500", LLM_FAULT_RATE: "1" },
+    () => 0,
+  );
+  assert.ok(injectFault);
+  let primaryCalls = 0;
+  let fallbackCalls = 0;
+  let fallbackReason: unknown;
+
+  const result = await runWithProviderFallback(
+    { prompt: "test" },
+    async () => {
+      primaryCalls += 1;
+      throw injectFault();
+    },
+    async () => {
+      fallbackCalls += 1;
+      return "recovered";
+    },
+    (error) => {
+      fallbackReason = error;
+    },
+    { maxRetries: 0 },
+  );
+
+  assert.equal(result, "recovered");
+  assert.equal(primaryCalls, 1);
+  assert.equal(fallbackCalls, 1);
+  assert.equal(getProviderErrorDetails(fallbackReason).providerErrorStatusCode, 500);
+});
+
 test("fallback receives the exact same messages and tool schemas", async () => {
   const params = {
     messages: [{ role: "assistant", content: "Use the same tool call." }],

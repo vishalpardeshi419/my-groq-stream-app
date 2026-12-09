@@ -362,6 +362,17 @@ test("Test 5: Unrelated general question - general mode only when explicitly per
   assert.equal(determineAnswerPath(0, ambiguousIntent, true), "general");
 });
 
+test("standalone greetings route to general chat without document citation checks", () => {
+  for (const greeting of ["Hi", "Hello!", "Hey there."]) {
+    const intent = classifyQuestionIntent(greeting);
+    assert.equal(intent.intent, "general");
+    assert.equal(intent.reason, "casual-greeting");
+    assert.equal(determineAnswerPath(0, intent.intent, false), "general");
+  }
+
+  assert.equal(classifyQuestionIntent("Hi, what is a closure?").intent, "ambiguous");
+});
+
 test("General mode simple question has a non-empty error when generation is empty", () => {
   const question = "What is 2 + 2?";
   const intent = classifyQuestionIntent(question);
@@ -683,7 +694,7 @@ test("Test 9: Unrelated general question stays general even when retrieval finds
   assert.equal(shouldUseGeneralFallback(intent.intent, true, 3), false);
 });
 
-test("Test 10: General mode prompt disclaims document grounding and live data limits", () => {
+test("Test 10: General mode permits document citations only from retrieved sources and disclaims unavailable live data", () => {
   assert.equal(
     GENERAL_MODE_INSTRUCTIONS.includes(
       "You do not have access to live or real-time information unless you call a tool",
@@ -698,12 +709,20 @@ test("Test 10: General mode prompt disclaims document grounding and live data li
   );
   assert.equal(
     GENERAL_MODE_INSTRUCTIONS.includes(
-      "not uploaded documents or document retrieval",
+      "Answer from general knowledge unless the user asks about uploaded documents and you successfully call search_docs",
     ),
     true,
   );
   assert.equal(
-    GENERAL_MODE_INSTRUCTIONS.includes("Do not include document citations"),
+    GENERAL_MODE_INSTRUCTIONS.includes(
+      "cite only its exact source_id values for claims supported by those excerpts",
+    ),
+    true,
+  );
+  assert.equal(
+    GENERAL_MODE_INSTRUCTIONS.includes(
+      "never invent citations or treat an empty/failed search as document evidence",
+    ),
     true,
   );
 });

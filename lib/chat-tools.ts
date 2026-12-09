@@ -1,20 +1,27 @@
+import { randomUUID } from "node:crypto";
 import { tool } from "ai";
 import { z } from "zod";
 import { logStructuredEvent } from "@/lib/llm";
 import { getRuntimeLogs } from "@/lib/runtime-logs";
 import { fetchCurrentWeather } from "@/lib/weather";
+import type { RagSearchChunk } from "@/lib/rag/search";
 import {
   calculate,
+  DEMO_ORDER_STATUSES,
+  getRecord,
   getCurrentTime,
   getOrderDetails,
+  listRecords,
   searchNotes,
   searchRefundPolicy,
   simulateRefund,
+  updateRecord,
 } from "@/lib/agent-tools";
 import {
   createAgentToolExecutor,
   getToolFaultInjectorFromEnv,
 } from "@/lib/agent-tool-executor";
+import { requiresChatToolApproval } from "@/lib/chat-tool-risk";
 
 export const CHAT_TOOL_INSTRUCTIONS = [
   "For a request that needs tools, start with a short, user-facing plan of up to three steps; before each later tool call, briefly state the next action and adapt it to the results so far.",
@@ -22,6 +29,9 @@ export const CHAT_TOOL_INSTRUCTIONS = [
   "Use get_time for the current system timestamp.",
   "Use calculator for arithmetic instead of estimating.",
   "Use search_notes when the user asks about saved notes.",
+  "Use search_docs only when the user asks about their uploaded documents. Cite exact source_id values returned by search_docs for claims based on those excerpts. An empty result means no matching chunks were found; a failed search means the documents could not be searched, not that they lack the answer.",
+  "Use get_record and list_records to inspect the available demo order records. These records are an in-memory fixture, not durable user data.",
+  "Use update_record only when the user requests a change to a demo order. It always pauses for explicit approval; do not claim a change happened before the tool returns success.",
   "Use get_weather when the user asks for current weather. If it returns ok=false, explain the error and do not invent weather data.",
   "Use get_recent_usage when the user asks about token usage or recent request performance. This reads only this chat's locally captured usage events.",
   "For refund questions, search_refund_policy first, then get_order_details. Only call refund_order after confirming the order meets the policy. refund_order is simulated and always requires explicit human approval.",
@@ -49,6 +59,26 @@ const refundPolicyInputSchema = z.object({
 const orderInputSchema = z.object({
   orderId: z.string().trim().min(1).max(32).describe("Order identifier, such as 123"),
 });
+const searchDocsInputSchema = z.object({
+  query: z.string().trim().min(1).max(1_000).describe("Focused search query about uploaded documents"),
+  top_k: z.number().int().min(1).max(3).default(3).describe("Maximum number of matching chunks to return"),
+});
+const recordInputSchema = z.object({
+  record_id: z.string().trim().min(1).max(32).describe("Demo record identifier, such as 123"),
+});
+const listRecordsInputSchema = z.object({
+  status: z.enum(DEMO_ORDER_STATUSES).optional().describe("Optional order status filter"),
+});
+const updateRecordInputSchema = z.object({
+  record_id: z.string().trim().min(1).max(32).describe("Demo record identifier"),
+  patch: z.object({
+    status: z.enum(DEMO_ORDER_STATUSES).optional(),
+    opened: z.boolean().optional(),
+  }).strict().refine(
+    (patch) => patch.status !== undefined || patch.opened !== undefined,
+    "Provide at least one supported field to update.",
+  ),
+}).strict();
 const refundInputSchema = z.object({
   orderId: z.string().trim().min(1).max(32).describe("Order identifier"),
   amount: z.number().positive().max(1_000_000).describe("Refund amount in INR"),
@@ -62,10 +92,14 @@ export const CHAT_TOOL_INPUT_SCHEMAS = {
   get_time: timeInputSchema,
   calculator: calculatorInputSchema,
   search_notes: searchNotesInputSchema,
+  search_docs: searchDocsInputSchema,
   get_weather: weatherInputSchema,
   get_recent_usage: usageInputSchema,
   search_refund_policy: refundPolicyInputSchema,
   get_order_details: orderInputSchema,
+  get_record: recordInputSchema,
+  list_records: listRecordsInputSchema,
+  update_record: updateRecordInputSchema,
   refund_order: refundInputSchema,
   report_tool_error: toolCallErrorInputSchema,
 };
@@ -85,6 +119,12 @@ export const CHAT_TOOL_SCHEMAS = [
     name: "search_notes",
     description: "Search the local hardcoded notes dictionary.",
     inputSchema: z.toJSONSchema(searchNotesInputSchema),
+  },
+  {
+    name: "search_docs",
+    description:
+      "Search only the authenticated user's uploaded document chunks with the existing hybrid retriever and return source IDs for citations.",
+    inputSchema: z.toJSONSchema(searchDocsInputSchema),
   },
   {
     name: "get_weather",
@@ -108,6 +148,24 @@ export const CHAT_TOOL_SCHEMAS = [
     inputSchema: z.toJSONSchema(orderInputSchema),
   },
   {
+    name: "get_record",
+    description:
+      "Read one record from the in-memory demo order fixture; this is not a persistent database lookup.",
+    inputSchema: z.toJSONSchema(recordInputSchema),
+  },
+  {
+    name: "list_records",
+    description:
+      "List in-memory demo order records, optionally filtered by order status; this is not a persistent database query.",
+    inputSchema: z.toJSONSchema(listRecordsInputSchema),
+  },
+  {
+    name: "update_record",
+    description:
+      "Propose a narrowly scoped status/opened update to an in-memory demo order. Always requires explicit human approval and is not durable.",
+    inputSchema: z.toJSONSchema(updateRecordInputSchema),
+  },
+  {
     name: "refund_order",
     description:
       "Simulate a refund for an eligible demo order. This action always requires human approval and never issues a real payment.",
@@ -121,7 +179,50 @@ export const CHAT_TOOL_SCHEMAS = [
   },
 ];
 
-export function createChatTools(chatId: string, requestId?: string) {
+export type ChatDocumentSearchInput =
+  Parameters<
+    typeof import("@/lib/rag/retrieve").retrieveDocumentChunksWithTrace
+  >[0];
+export type ChatDocumentSearch = (
+  input: ChatDocumentSearchInput,
+) => Promise<{ chunks: RagSearchChunk[] }>;
+
+const defaultChatDocumentSearch: ChatDocumentSearch = async (input) => {
+  const { retrieveDocumentChunksWithTrace } = await import("@/lib/rag/retrieve");
+  return retrieveDocumentChunksWithTrace(input);
+};
+
+export async function searchDocs(
+  input: ChatDocumentSearchInput,
+  searchDocuments: ChatDocumentSearch = defaultChatDocumentSearch,
+) {
+  const { chunks } = await searchDocuments(input);
+  return {
+    ok: true as const,
+    query: input.query,
+    results: chunks.map((chunk) => ({
+      source_id: chunk.chunk_id,
+      chunk_id: chunk.chunk_id,
+      document_id: chunk.document_id,
+      source_file: chunk.source_file,
+      page_number: chunk.page_number,
+      section_title: chunk.section_title,
+      content: chunk.content,
+      similarity: chunk.similarity,
+    })),
+  };
+}
+
+export function createChatTools(
+  chatId: string,
+  requestId?: string,
+  options: {
+    userId?: string | null;
+    searchDocuments?: ChatDocumentSearch;
+  } = {},
+) {
+  const { userId = null, searchDocuments = defaultChatDocumentSearch } =
+    options;
   const executeTool = createAgentToolExecutor((toolName, error) => {
     logStructuredEvent("llm.tool.execution_failed", {
       chatId,
@@ -131,6 +232,10 @@ export function createChatTools(chatId: string, requestId?: string) {
     });
   }, {
     injectFault: getToolFaultInjectorFromEnv(),
+    timeoutMsByTool: {
+      search_docs: 15_000,
+      get_weather: 10_000,
+    },
     onEvent(event) {
       logStructuredEvent(`agent.tool.${event.type}`, {
         chatId,
@@ -172,6 +277,50 @@ export function createChatTools(chatId: string, requestId?: string) {
           { query },
           () => searchNotes(query),
           { signal: abortSignal },
+        ),
+    }),
+    search_docs: tool({
+      description:
+        "Search the signed-in user's uploaded documents and return source IDs for citations. Do not treat retrieval failure as evidence that the documents lack the answer.",
+      inputSchema: searchDocsInputSchema,
+      execute: async ({ query, top_k }, { abortSignal }) =>
+        executeTool(
+          "search_docs",
+          { query, top_k },
+          async ({ signal }) => {
+            if (!userId) {
+              return {
+                ok: false as const,
+                code: "authentication-required",
+                retryable: false,
+                error: "Sign in to search uploaded documents.",
+              };
+            }
+
+            try {
+              return await searchDocs(
+                {
+                  userId,
+                  query,
+                  topK: top_k,
+                  requestId: requestId ?? randomUUID(),
+                  chatId,
+                  signal,
+                },
+                searchDocuments,
+              );
+            } catch (error) {
+              logStructuredEvent("agent.tool.search_docs_failed", {
+                chatId,
+                requestId,
+                errorType: error instanceof Error ? error.name : typeof error,
+              });
+              throw new Error("Document search failed. Please try again.", {
+                cause: error,
+              });
+            }
+          },
+          { signal: abortSignal, maxRetries: 0 },
         ),
     }),
     get_weather: tool({
@@ -267,11 +416,48 @@ export function createChatTools(chatId: string, requestId?: string) {
           { signal: abortSignal },
         ),
     }),
+    get_record: tool({
+      description:
+        "Read one record from the in-memory demo order fixture; this is not persistent user data.",
+      inputSchema: recordInputSchema,
+      execute: async ({ record_id }, { abortSignal }) =>
+        executeTool(
+          "get_record",
+          { record_id },
+          () => getRecord(record_id),
+          { signal: abortSignal },
+        ),
+    }),
+    list_records: tool({
+      description:
+        "List in-memory demo order records, optionally filtered by status.",
+      inputSchema: listRecordsInputSchema,
+      execute: async ({ status }, { abortSignal }) =>
+        executeTool(
+          "list_records",
+          { status },
+          () => listRecords(status),
+          { signal: abortSignal },
+        ),
+    }),
+    update_record: tool({
+      description:
+        "Propose a narrowly scoped update to an in-memory demo order. Always requires explicit human approval; no change occurs before approval.",
+      inputSchema: updateRecordInputSchema,
+      needsApproval: requiresChatToolApproval("update_record"),
+      execute: async ({ record_id, patch }, { abortSignal }) =>
+        executeTool(
+          "update_record",
+          { record_id, patch },
+          () => updateRecord(record_id, patch),
+          { signal: abortSignal, maxRetries: 0 },
+        ),
+    }),
     refund_order: tool({
       description:
         "Simulate a refund for an eligible demo order. This action always requires human approval and never issues a real payment.",
       inputSchema: refundInputSchema,
-      needsApproval: true,
+      needsApproval: requiresChatToolApproval("refund_order"),
       execute: async ({ orderId, amount }, { abortSignal }) =>
         executeTool(
           "refund_order",

@@ -254,7 +254,7 @@ export function getProviderFaultInjectorFromEnv(
   const mode = env.LLM_FAULT_MODE;
   const rate = Number(env.LLM_FAULT_RATE ?? "0");
   if (
-    !["http-500", "rate-limit"].includes(mode ?? "") ||
+    !["http-500", "rate-limit", "rate-limit-long"].includes(mode ?? "") ||
     !Number.isFinite(rate) ||
     rate <= 0 ||
     rate > 1
@@ -264,11 +264,20 @@ export function getProviderFaultInjectorFromEnv(
 
   return () => {
     if (random() >= rate) return undefined;
-    const statusCode = mode === "rate-limit" ? 429 : 500;
-    return Object.assign(
+    const statusCode = mode === "http-500" ? 500 : 429;
+    const error = Object.assign(
       new Error(`Simulated provider HTTP ${statusCode}.`),
       { statusCode },
     );
+    if (mode === "rate-limit-long") {
+      const retryAfterMs = Number(env.LLM_FAULT_RETRY_AFTER_MS ?? "60000");
+      if (Number.isFinite(retryAfterMs) && retryAfterMs >= 0) {
+        Object.assign(error, {
+          responseHeaders: { "retry-after-ms": String(retryAfterMs) },
+        });
+      }
+    }
+    return error;
   };
 }
 

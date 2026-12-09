@@ -10,10 +10,12 @@ import {
   Send,
   ShieldAlert,
   Square,
+  Trash2,
   X,
 } from "lucide-react";
 import { useChat } from "@ai-sdk/react";
 import { authClient } from "@/lib/auth-client";
+import { getChatToolRiskClass } from "@/lib/chat-tool-risk";
 import { RuntimeLogsPanel } from "@/components/runtime-logs-panel";
 import type { RetrievalTrace } from "@/lib/rag/retrieval-trace";
 import { RetrievalTracePanel } from "@/components/retrieval-trace-panel";
@@ -120,6 +122,7 @@ export default function ChatComponent() {
   const [input, setInput] = useState("");
   const [generalMode, setGeneralMode] = useState(false);
   const [isLogsOpen, setIsLogsOpen] = useState(true);
+  const [isClearingChat, setIsClearingChat] = useState(false);
   const [auditMetrics, setAuditMetrics] = useState<TokenAuditMetrics | null>(null);
   const [chatId, setChatId] = useState("");
   const [loadedOwnerKey, setLoadedOwnerKey] = useState<string | null>(null);
@@ -236,6 +239,49 @@ export default function ChatComponent() {
     ),
   );
 
+  async function clearChat() {
+    if (!chatId || isLoading || isRestoring || isClearingChat) return;
+    if (
+      !window.confirm(
+        "Delete this chat and its saved conversation? This cannot be undone.",
+      )
+    ) {
+      return;
+    }
+
+    setIsClearingChat(true);
+    try {
+      const response = await fetch(
+        `/api/chat?chatId=${encodeURIComponent(chatId)}`,
+        { method: "DELETE" },
+      );
+      if (!response.ok) {
+        throw new Error(
+          response.status === 409
+            ? "A response is still running. Stop it before deleting this chat."
+            : "Unable to delete the saved conversation. Please try again.",
+        );
+      }
+
+      setMessages([]);
+      setInput("");
+      setApprovalResponses([]);
+      setEditedInputs({});
+      setEditingApprovalId(null);
+      setAuditMetrics(null);
+      setRestoreError("");
+      shouldFollowChatRef.current = true;
+    } catch (clearError) {
+      setRestoreError(
+        clearError instanceof Error
+          ? clearError.message
+          : "Unable to delete the saved conversation. Please try again.",
+      );
+    } finally {
+      setIsClearingChat(false);
+    }
+  }
+
   async function respondToApproval({
     approvalId,
     approved,
@@ -327,6 +373,18 @@ export default function ChatComponent() {
               aria-label="Primary navigation"
               className="flex flex-wrap items-center gap-3 text-sm"
             >
+              <button
+                type="button"
+                onClick={() => void clearChat()}
+                disabled={
+                  isLoading || isRestoring || !chatId || isClearingChat
+                }
+                aria-label="Clear chat"
+                className="inline-flex h-9 items-center gap-2 rounded-lg border border-red-900/70 px-3 text-red-200 transition-colors hover:bg-red-950/60 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <Trash2 aria-hidden="true" className="h-4 w-4" />
+                {isClearingChat ? "Clearing…" : "Clear chat"}
+              </button>
               <button
                 type="button"
                 onClick={() => setIsLogsOpen((open) => !open)}
@@ -587,6 +645,7 @@ export default function ChatComponent() {
                   "approval" in part ? part.approval : undefined;
                 const isAwaitingApproval =
                   part.state === "approval-requested" && approval != null;
+                const riskClass = getChatToolRiskClass(toolName);
 
                 return (
                   <section
@@ -599,6 +658,9 @@ export default function ChatComponent() {
                         <ShieldAlert className="h-4 w-4 text-amber-600" />
                       )}
                       <span>{toolName}</span>
+                      <span className="text-xs font-normal text-slate-400">
+                        Risk: {riskClass.replaceAll("-", " ")}
+                      </span>
                       {isAwaitingApproval && (
                         <span className="ml-auto text-xs text-amber-400">
                           Approval required
@@ -774,7 +836,14 @@ export default function ChatComponent() {
         onSubmit={(event) => {
           event.preventDefault();
           const text = input.trim();
-          if (!text || isLoading || isRestoring || pendingApproval || !chatId) {
+          if (
+            !text ||
+            isLoading ||
+            isRestoring ||
+            isClearingChat ||
+            pendingApproval ||
+            !chatId
+          ) {
             return;
           }
           setAuditMetrics(null);
@@ -794,7 +863,7 @@ export default function ChatComponent() {
                 ? "Respond to the pending action above"
                 : "Ask Groq something..."
             }
-            disabled={isRestoring || pendingApproval}
+            disabled={isRestoring || isClearingChat || pendingApproval}
             className="min-w-0 flex-1 rounded-xl border border-slate-700 bg-slate-900/70 px-4 py-3 text-sm text-slate-100 placeholder:text-slate-500 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/30 disabled:opacity-60"
           />
 
@@ -810,7 +879,13 @@ export default function ChatComponent() {
           ) : (
             <button
               type="submit"
-              disabled={!input.trim() || isRestoring || pendingApproval || !chatId}
+              disabled={
+                !input.trim() ||
+                isRestoring ||
+                isClearingChat ||
+                pendingApproval ||
+                !chatId
+              }
               className="flex min-w-[44px] items-center justify-center rounded-xl bg-blue-600 p-3 text-white transition-colors hover:bg-blue-500 disabled:cursor-not-allowed disabled:opacity-50"
               title="Send message"
             >

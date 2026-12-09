@@ -290,20 +290,23 @@ extension.
   lock, and builds model context from that trusted history. Tool approvals use a separate compact decision payload;
   the server applies it to the saved pending tool call rather than accepting a
   client-resubmitted transcript.
+- **Clear chat** at the top confirms before deleting the current saved transcript. Deletion is scoped to the signed-in owner (or anonymous session) and is refused while a response is running.
 - Repeated message IDs are rejected, so retried requests cannot append or run the
   same user message twice. History remains in `chat_agent_sessions`; no separate
   message table is used.
 - You can stop an in-progress response; the request's abort signal is forwarded to the model stream.
 - The route currently uses `openai/gpt-oss-120b` and the default assistant prompt in `lib/prompts.ts`.
 - `lib/llm.ts` centralizes the Groq model, optional OpenAI fallback, output-token limit, retry policy, SDK call, and LLM lifecycle logging.
-- The model can call `get_weather` for current conditions from OpenWeather and `get_recent_usage` for recent usage metrics from the current chat's development logs. It can execute up to five calls concurrently in a step.
+- The model can call `search_docs` to reuse the existing user-scoped hybrid vector/PostgreSQL retrieval and return source IDs, `get_weather` for current conditions, and `get_recent_usage` for development metrics. It can also read demo records with `get_record` and `list_records`. `update_record` only changes the in-memory demo-order fixture; it is not persistent application data.
 - The assistant gives a brief user-facing plan before tool work and adapts its next action to each result without exposing private chain-of-thought. Exact repeated tool calls are not re-executed; the prior result and a request to try another approach are returned to the model.
-- Tool calls have an 8-second timeout, at most two retries for explicitly retryable failures, exponential backoff with jitter, and a 2,048-token output cap. Retry, timeout, failure, and compaction decisions are logged as structured events. Refund execution is never automatically retried and remains behind the explicit approval gate.
+- Read-only tools run automatically. `update_record` is a reversible write and `refund_order` is an external-action class; both require explicit approval. The UI shows the tool name, risk class, and arguments, and supports approve, reject, or edit. Edited arguments are validated again on the server before resuming.
+- Tool calls have an 8-second timeout, at most two retries for explicitly retryable failures, exponential backoff with jitter, and a 2,048-token output cap. Retry, timeout, failure, and compaction decisions are logged as structured events. Writes and external actions are never automatically retried.
 - The model naturally ends when the task is complete; execution also has an eight-step limit, a cumulative 200,000-token cap (including approval pauses), and a 25-second wall-clock limit. Limit stops preserve partial output and append a clear explanation.
 - Groq transient failures (429, 5xx, timeouts, and selected network errors) are retried twice with backoff and jitter when the delay fits the remaining request budget. An over-budget 429 fails fast with the service-busy message even when a fallback model is configured; the retry-after value and decision are logged. Other over-budget transient failures may use the configured OpenAI fallback.
 - General-mode completions use the model's final text when available. Empty responses never leave a source label without answer text: live-information questions receive a clear inability-to-provide-live-data reply, while other empty responses receive a service error. Provider failures preserve their service error.
 - Invalid tool names and arguments are converted into a bounded correction result. The model gets at most two correction attempts; the second correction tells it to stop and explain the issue.
 - Chat history, pending approvals, step counts, and cumulative run-token totals persist in the PostgreSQL `chat_agent_sessions` table. `DATABASE_URL` is required in production; development defaults to the local `rag_db` database. A separate lifecycle hook logs completed or cancelled assistant responses but does not write a second message table.
+- The existing general-knowledge-fallback checkbox remains unchanged; within the selected chat path the AI SDK chooses among available tools automatically, while risky actions require a manual approval decision. The existing approval checkpoint pauses and resumes those actions without repeating completed tool calls. Record tools currently use the demo order fixture because no business-record table/API exists; fixture updates are process-local and reset when the server restarts.
 
 ## Token auditing
 
@@ -328,7 +331,7 @@ The `/logs` page reads from a development-only in-memory buffer that retains the
 
 The tool fault injector is disabled unless both `AGENT_FAULT_MODE` and a rate between `0` and `1` are set. Supported modes are `timeout`, `http-500`, and `bloated-output`. The provider injector uses `LLM_FAULT_MODE=http-500` or `rate-limit` with `LLM_FAULT_RATE`; a configured OpenAI key exercises cross-provider fallback. These switches are for controlled local tests only.
 
-The repository did not contain a reusable Day 18 ten-task runner, so `tests/agent-chaos.test.ts` adds a deterministic ten-scenario regression set covering the existing tools, oversized results, injected failures, and both approval decisions. The tests use fake failures and do not call live model or weather APIs.
+`tests/agent-chaos.test.ts` and `tests/agent-workflow.test.ts` cover deterministic tool failures, retrieval/source metadata, fixture records, multi-tool AI SDK continuation, validation, approval rejection and edits, pause/resume, step limits, and tool-result safeguards. The tests use mocks and do not call live Groq, document embeddings, or weather APIs.
 
 ## Validation
 

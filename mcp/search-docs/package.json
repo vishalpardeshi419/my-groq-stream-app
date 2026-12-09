@@ -1,0 +1,16 @@
+{
+  "name": "search-docs-mcp-server",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "tsx --tsconfig ./tsconfig.json server.ts",
+    "test": "tsx --test --tsconfig ./tsconfig.json schema.test.ts"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/server": "2.5.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "tsx": "^4.23.15"
+  }
+}

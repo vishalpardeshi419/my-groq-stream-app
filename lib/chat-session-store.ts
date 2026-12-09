@@ -59,6 +59,13 @@ export class DuplicateChatRequestError extends Error {
   }
 }
 
+export class ChatSessionRunningError extends Error {
+  constructor() {
+    super("A response is still running for this chat.");
+    this.name = "ChatSessionRunningError";
+  }
+}
+
 function getPendingToolCalls(messages: UIMessage[]): PendingToolCall[] {
   const pending: PendingToolCall[] = [];
 
@@ -269,6 +276,44 @@ export async function getChatSession(chatId: string, userId: string | null) {
   );
 
   return result.rows[0] ? toChatSession(result.rows[0]) : null;
+}
+
+export async function deleteChatSession(
+  chatId: string,
+  userId: string | null,
+) {
+  const client = await getDatabasePool().connect();
+
+  try {
+    await client.query("BEGIN");
+    const result = await client.query<{ status: ChatSession["status"] }>(
+      `SELECT status
+       FROM chat_agent_sessions
+       WHERE chat_id = $1 AND user_id IS NOT DISTINCT FROM $2
+       FOR UPDATE`,
+      [chatId, userId],
+    );
+    const session = result.rows[0];
+
+    if (session?.status === "running") {
+      throw new ChatSessionRunningError();
+    }
+
+    if (session) {
+      await client.query(
+        `DELETE FROM chat_agent_sessions
+         WHERE chat_id = $1 AND user_id IS NOT DISTINCT FROM $2`,
+        [chatId, userId],
+      );
+    }
+
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
 }
 
 export async function beginChatRun<T>(

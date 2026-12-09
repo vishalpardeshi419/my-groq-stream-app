@@ -1,8 +1,13 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { ArrowLeft, RefreshCw, Search, Trash2, X } from "lucide-react";
 import type { RuntimeLogEntry } from "@/lib/runtime-logs";
+import {
+  groupRuntimeLogs,
+  type RuntimeLogGroup,
+  type RuntimeLogGroupStatus,
+} from "@/lib/runtime-log-groups";
 
 type RuntimeLogsPanelProps = {
   isOpen?: boolean;
@@ -51,6 +56,12 @@ function getStatusBadgeClass(status: string, embedded: boolean) {
       ? embedded
         ? "bg-red-500/15 text-red-300"
         : "bg-red-100 text-red-800"
+      : ["timed out", "abstained"].some((value) =>
+          normalizedStatus.includes(value),
+        )
+        ? embedded
+          ? "bg-amber-500/15 text-amber-300"
+          : "bg-amber-100 text-amber-800"
       : ["in progress", "aborted"].some((value) =>
           normalizedStatus.includes(value),
         )
@@ -62,6 +73,36 @@ function getStatusBadgeClass(status: string, embedded: boolean) {
         : "bg-black/5 text-foreground/75";
 
   return `rounded-full px-2 py-0.5 font-medium ${colors}`;
+}
+
+function formatGroupStatus(status: RuntimeLogGroupStatus) {
+  return status === "other" ? "Other events" : status;
+}
+
+function formatTimestamp(timestamp: string) {
+  const parsed = Date.parse(timestamp);
+  return Number.isNaN(parsed) ? "—" : new Date(parsed).toLocaleString();
+}
+
+function formatLatency(latencyMs: number | null) {
+  if (latencyMs === null) return "—";
+  if (latencyMs < 1_000) return `${latencyMs} ms`;
+  return `${(latencyMs / 1_000).toFixed(2)} s`;
+}
+
+function matchesGroup(
+  group: RuntimeLogGroup,
+  eventFilter: string,
+  normalizedSearch: string,
+) {
+  return group.events.some((entry) => {
+    if (eventFilter !== "all" && entry.event !== eventFilter) return false;
+    if (!normalizedSearch) return true;
+    return (
+      group.question.toLowerCase().includes(normalizedSearch) ||
+      JSON.stringify(entry).toLowerCase().includes(normalizedSearch)
+    );
+  });
 }
 
 export function RuntimeLogsPanel({
@@ -76,6 +117,9 @@ export function RuntimeLogsPanel({
   const [refreshVersion, setRefreshVersion] = useState(0);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [expansionOverrides, setExpansionOverrides] = useState<
+    Map<string, boolean>
+  >(() => new Map());
 
   useEffect(() => {
     if (!isOpen) return;
@@ -122,18 +166,17 @@ export function RuntimeLogsPanel({
     };
   }, [autoRefresh, isOpen, refreshVersion]);
 
+  const groups = useMemo(() => groupRuntimeLogs(logs), [logs]);
+  const latestGroupId = groups[0]?.id;
   const events = Array.from(new Set(logs.map((entry) => entry.event))).sort();
   const normalizedSearch = search.trim().toLowerCase();
-  const filteredLogs = logs
-    .filter((entry) => {
-      if (eventFilter !== "all" && entry.event !== eventFilter) return false;
-      if (!normalizedSearch) return true;
-      return JSON.stringify(entry).toLowerCase().includes(normalizedSearch);
-    })
-    .sort(
-      (left, right) =>
-        Date.parse(right.timestamp) - Date.parse(left.timestamp),
-    );
+  const filteredGroups = groups.filter((group) =>
+    matchesGroup(group, eventFilter, normalizedSearch),
+  );
+  const filteredEventCount = filteredGroups.reduce(
+    (count, group) => count + group.events.length,
+    0,
+  );
 
   async function clearLogs() {
     try {
@@ -295,7 +338,8 @@ export function RuntimeLogsPanel({
         className={`flex shrink-0 items-center justify-between gap-2 px-4 py-3 text-xs ${mutedTextClass}`}
       >
         <span>
-          {filteredLogs.length} shown · {logs.length} retained
+          {filteredGroups.length} groups · {filteredEventCount} events shown ·{" "}
+          {logs.length} retained
         </span>
         <span className="hidden sm:inline">
           Refreshes every 3 seconds
@@ -317,7 +361,7 @@ export function RuntimeLogsPanel({
           embedded ? "divide-y divide-slate-800" : "divide-y divide-black/10 dark:divide-white/15"
         }`}
       >
-        {filteredLogs.length === 0 ? (
+        {filteredGroups.length === 0 ? (
           <div className="py-12 text-center">
             <p className="text-sm font-medium">
               {logs.length ? "No matching events" : "No runtime events yet"}
@@ -329,51 +373,118 @@ export function RuntimeLogsPanel({
             </p>
           </div>
         ) : (
-          filteredLogs.map((entry) => (
-            <details key={entry.id} className="group py-3">
+          filteredGroups.map((group) => (
+            <details
+              key={group.id}
+              open={
+                expansionOverrides.get(group.id) ??
+                group.id === latestGroupId
+              }
+              onToggle={(event) => {
+                const isOpen = event.currentTarget.open;
+                setExpansionOverrides((current) => {
+                  const next = new Map(current);
+                  next.set(group.id, isOpen);
+                  return next;
+                });
+              }}
+              className="group py-3"
+            >
               <summary className="flex cursor-pointer flex-wrap items-start gap-x-3 gap-y-2 text-xs">
                 <span className="min-w-0 flex-1">
                   <span
-                    className={`block truncate font-mono text-[13px] ${
+                    className={`block truncate text-[13px] font-medium ${
                       embedded ? "text-slate-100" : "text-foreground"
                     }`}
                   >
-                    {entry.event}
+                    {group.question}
                   </span>
-                  <span className={`mt-1 block truncate font-mono ${mutedTextClass}`}>
-                    {typeof entry.requestId === "string"
-                      ? entry.requestId
-                      : entry.id}
+                  {group.requestId && (
+                    <span
+                      className={`mt-1 block truncate font-mono ${mutedTextClass}`}
+                    >
+                      {group.requestId}
+                    </span>
+                  )}
+                  <span
+                    className={`mt-1 block font-mono ${mutedTextClass}`}
+                  >
+                    {group.events.length} events
                   </span>
+                  {group.toolUsage.length > 0 && (
+                    <span
+                      className={`mt-1 block truncate ${mutedTextClass}`}
+                      aria-label="Tools used"
+                    >
+                      Tools:{" "}
+                      {group.toolUsage
+                        .map(
+                          ({ toolName, callCount, attemptCount }) =>
+                            `${toolName} ×${callCount}${
+                              attemptCount !== callCount
+                                ? attemptCount > 0
+                                  ? ` (${attemptCount} attempts)`
+                                  : " (not executed)"
+                                : ""
+                            }`,
+                        )
+                        .join(" · ")}
+                    </span>
+                  )}
                 </span>
                 <span
                   className={`flex max-w-full flex-wrap items-center justify-end gap-x-3 gap-y-1 text-right tabular-nums ${mutedTextClass}`}
                 >
-                  <time>{new Date(entry.timestamp).toLocaleString()}</time>
+                  <time dateTime={group.timestamp}>
+                    {formatTimestamp(group.timestamp)}
+                  </time>
                   <span
-                    className={getStatusBadgeClass(
-                      getDisplayStatus(entry),
-                      embedded,
-                    )}
+                    className={getStatusBadgeClass(formatGroupStatus(group.status), embedded)}
                   >
-                    {getDisplayStatus(entry)}
+                    {formatGroupStatus(group.status)}
                   </span>
-                  <span>
-                    {typeof entry.latencyMs === "number"
-                      ? `${entry.latencyMs} ms`
-                      : "—"}
-                  </span>
+                  <span>{formatLatency(group.latencyMs)}</span>
                 </span>
               </summary>
-              <pre
-                className={`chat-scroll mt-3 max-h-96 overflow-auto rounded-lg border p-3 text-xs leading-5 ${
-                  embedded
-                    ? "border-slate-800 bg-slate-950 text-slate-300"
-                    : "border-black/10 bg-black/[.03] text-foreground/80 dark:border-white/15 dark:bg-white/[.04]"
-                }`}
-              >
-                {JSON.stringify(entry, null, 2)}
-              </pre>
+              <div className="mt-2 border-l pl-3">
+                {group.events.map((entry) => (
+                  <details key={entry.id} className="border-t py-2 first:border-t-0">
+                    <summary className="flex cursor-pointer flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+                      <span className="min-w-0 flex-1 truncate font-mono">
+                        {entry.event}
+                      </span>
+                      <time
+                        className={`tabular-nums ${mutedTextClass}`}
+                        dateTime={entry.timestamp}
+                      >
+                        {formatTimestamp(entry.timestamp)}
+                      </time>
+                      <span
+                        className={getStatusBadgeClass(
+                          getDisplayStatus(entry),
+                          embedded,
+                        )}
+                      >
+                        {getDisplayStatus(entry)}
+                      </span>
+                      <span className={`tabular-nums ${mutedTextClass}`}>
+                        {typeof entry.latencyMs === "number"
+                          ? `${entry.latencyMs} ms`
+                          : "—"}
+                      </span>
+                    </summary>
+                    <pre
+                      className={`chat-scroll mt-2 max-h-96 overflow-auto rounded-lg border p-3 text-xs leading-5 ${
+                        embedded
+                          ? "border-slate-800 bg-slate-950 text-slate-300"
+                          : "border-black/10 bg-black/[.03] text-foreground/80 dark:border-white/15 dark:bg-white/[.04]"
+                      }`}
+                    >
+                      {JSON.stringify(entry, null, 2)}
+                    </pre>
+                  </details>
+                ))}
+              </div>
             </details>
           ))
         )}

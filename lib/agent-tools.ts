@@ -5,7 +5,26 @@ const notes = {
 const refundPolicy =
   "Orders delivered within the last 30 days are eligible for a refund if the item is unopened. Refunds over ₹1,000 require manager sign-off.";
 
-const orders = {
+export const DEMO_ORDER_STATUSES = [
+  "processing",
+  "shipped",
+  "delivered",
+  "cancelled",
+  "refunded",
+] as const;
+
+export type DemoOrderStatus = (typeof DEMO_ORDER_STATUSES)[number];
+
+type DemoOrderRecord = {
+  orderId: string;
+  amount: number;
+  currency: string;
+  daysSincePurchase: number;
+  status: DemoOrderStatus;
+  opened: boolean;
+};
+
+const orders: Record<string, DemoOrderRecord> = {
   "123": {
     orderId: "123",
     amount: 5_000,
@@ -141,10 +160,42 @@ export function searchRefundPolicy(query: string) {
 }
 
 export function getOrderDetails(orderId: string) {
-  const order = orders[orderId as keyof typeof orders];
+  const order = orders[orderId];
   return order
     ? { ok: true as const, order }
     : { ok: false as const, error: `Order ${orderId} was not found.` };
+}
+
+export function getRecord(recordId: string) {
+  const result = getOrderDetails(recordId);
+  return result.ok
+    ? {
+        ok: true as const,
+        record: { recordId, ...result.order },
+      }
+    : result;
+}
+
+export function listRecords(status?: DemoOrderStatus) {
+  const records = Object.entries(orders)
+    .filter(([, order]) => status === undefined || order.status === status)
+    .map(([recordId, order]) => ({ recordId, ...order }));
+
+  return { ok: true as const, count: records.length, records };
+}
+
+export type DemoOrderUpdate = Partial<
+  Pick<DemoOrderRecord, "status" | "opened">
+>;
+
+export function updateRecord(recordId: string, patch: DemoOrderUpdate) {
+  const order = orders[recordId];
+  if (!order) {
+    return { ok: false as const, error: `Record ${recordId} was not found.` };
+  }
+
+  Object.assign(order, patch);
+  return getRecord(recordId);
 }
 
 export function simulateRefund(orderId: string, amount: number) {

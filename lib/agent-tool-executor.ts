@@ -40,6 +40,7 @@ type StructuredToolFailure = {
 
 export type ToolExecutorOptions = {
   timeoutMs?: number;
+  timeoutMsByTool?: Readonly<Record<string, number>>;
   maxRetries?: number;
   backoffBaseMs?: number;
   maxBackoffMs?: number;
@@ -242,7 +243,13 @@ export function getToolFaultInjectorFromEnv(
   const mode = env.AGENT_FAULT_MODE;
   const rate = Number(env.AGENT_FAULT_RATE ?? "0");
   if (
-    !["timeout", "http-500", "bloated-output"].includes(mode ?? "") ||
+    ![
+      "timeout",
+      "http-500",
+      "bloated-output",
+      "malformed-json",
+      "unknown-tool",
+    ].includes(mode ?? "") ||
     !Number.isFinite(rate) ||
     rate <= 0 ||
     rate > 1
@@ -265,6 +272,18 @@ export function getToolFaultInjectorFromEnv(
         status: 500,
         retryable: true,
       });
+    }
+    if (mode === "malformed-json") {
+      return Object.assign(new SyntaxError("Simulated malformed tool JSON."), {
+        code: "malformed-json",
+        retryable: false,
+      });
+    }
+    if (mode === "unknown-tool") {
+      return Object.assign(
+        new Error('Simulated call to nonexistent tool "__missing_tool__".'),
+        { code: "unknown-tool", retryable: false },
+      );
     }
     return createAbortError();
   };
@@ -291,6 +310,8 @@ export function createAgentToolExecutor(
     execute: (context: { signal: AbortSignal }) => Result | Promise<Result>,
     executionOptions: { maxRetries?: number; signal?: AbortSignal } = {},
   ): Promise<Result | ToolExecutionFailure | TruncatedToolOutput> {
+    const toolTimeoutMs =
+      options.timeoutMsByTool?.[toolName] ?? timeoutMs;
     const key = `${toolName}:${stableSerialize(input)}`;
     const previous = results.get(key);
 
@@ -338,7 +359,7 @@ export function createAgentToolExecutor(
               }
               return execute({ signal });
             },
-            timeoutMs,
+            toolTimeoutMs,
             executionOptions.signal,
           );
           if (isRetryableResult(result) && attempt <= retries) {
@@ -411,7 +432,7 @@ export function createAgentToolExecutor(
           return {
             ok: false,
             error: timedOut
-              ? `Tool execution timed out after ${timeoutMs} ms.`
+              ? `Tool execution timed out after ${toolTimeoutMs} ms.`
               : getErrorMessage(error),
             code: details.code,
             retryable,

@@ -12,7 +12,12 @@ export type QuestionIntent = "document" | "general" | "ambiguous";
 
 export function classifyQuestionIntent(question: string): {
   intent: QuestionIntent;
-  reason: "document-reference" | "explicit-general" | "unrelated-general" | "ambiguous";
+  reason:
+    | "document-reference"
+    | "explicit-general"
+    | "casual-greeting"
+    | "unrelated-general"
+    | "ambiguous";
 } {
   const normalized = cleanQuestionForRetrieval(question);
   if (
@@ -28,6 +33,9 @@ export function classifyQuestionIntent(question: string): {
     )
   ) {
     return { intent: "general", reason: "explicit-general" };
+  }
+  if (/^(?:hi|hello|hey|howdy)(?:\s+there)?[.!?]*$/i.test(normalized)) {
+    return { intent: "general", reason: "casual-greeting" };
   }
   if (
     /^(?:(?:what(?:'s| is)?\s+)?(?:the\s+)?(?:weather|forecast)\b|(?:what(?:'s| is the )?(?:current )?time\b)|(?:what is|who is) the (?:capital|president|population) of\b)/i.test(
