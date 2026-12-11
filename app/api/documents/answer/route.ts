@@ -1,21 +1,21 @@
 import { randomUUID } from "node:crypto";
-import { countTokens } from "gpt-tokenizer/model/gpt-oss-120b";
 import { z } from "zod";
 import { auth } from "@/lib/auth";
-import { streamLlm } from "@/lib/llm";
+import { logStructuredEvent } from "@/lib/llm";
 import {
-  buildDocumentAnswerPrompt,
-  mapAnswerCitations,
   NO_DOCUMENT_ANSWER,
 } from "@/lib/rag/answer";
-import { embedQuery } from "@/lib/rag/embeddings";
-import { searchDocumentChunks } from "@/lib/rag/store";
+import { generateCitedDocumentAnswer } from "@/lib/rag/answer-generation";
+import { cleanQuestionForRetrieval } from "@/lib/rag/experimental";
+import { retrieveGroundedQuestionWithTrace } from "@/lib/rag/grounded-retrieval";
+import type { RetrievalTrace } from "@/lib/rag/retrieval-trace";
 
 const answerSchema = z.object({
   query: z.string().trim().min(1).max(1_000),
 });
 
 export async function POST(request: Request) {
+  const startedAt = Date.now();
   let userId: string;
   try {
     const session = await auth.api.getSession({ headers: request.headers });
@@ -61,48 +61,114 @@ export async function POST(request: Request) {
       { status: 400 },
     );
   }
+  if (!cleanQuestionForRetrieval(parsed.data.query)) {
+    return Response.json(
+      { error: "Provide a non-empty document question." },
+      { status: 400 },
+    );
+  }
 
   const requestId = randomUUID();
+  let retrievalTrace: RetrievalTrace | undefined;
+  let answerModelCalled = false;
   try {
-    const embedding = await embedQuery(parsed.data.query);
-    const chunks = await searchDocumentChunks({
+    const retrieval = await retrieveGroundedQuestionWithTrace({
       userId,
-      embedding,
+      query: parsed.data.query,
       topK: 5,
-    });
-
-    if (chunks.length === 0) {
-      return Response.json({ answer: NO_DOCUMENT_ANSWER, citations: [] });
-    }
-
-    const { system, sources } = buildDocumentAnswerPrompt(chunks);
-    const estimatedInputTokens = countTokens(`${system}\n${parsed.data.query}`);
-    const result = streamLlm({
       requestId,
-      chatId: requestId,
-      estimatedInputTokens,
-      system,
-      messages: [{ role: "user", content: parsed.data.query }],
-      abortSignal: request.signal,
+      signal: request.signal,
     });
-    let generated = "";
-    for await (const textDelta of result.textStream) {
-      generated += textDelta;
-    }
-    const mapped = mapAnswerCitations(generated, sources);
+    retrievalTrace = retrieval.trace;
 
-    return Response.json(mapped);
-  } catch (error) {
-    console.error(
-      JSON.stringify({
-        event: "rag.answer.failed",
+    if (retrieval.chunks.length === 0) {
+      logStructuredEvent("rag.answer.completed", {
         requestId,
-        userId,
-        errorType: error instanceof Error ? error.name : typeof error,
-      }),
-    );
+        originalQuestion: parsed.data.query,
+        cleanedQuestion: retrieval.cleanedQuestion,
+        intent: "document",
+        selectedMode: "not-in-document",
+        answerModelCalled: false,
+        citationCount: 0,
+        status: "completed",
+        latencyMs: Date.now() - startedAt,
+      });
+      return Response.json({
+        answer: NO_DOCUMENT_ANSWER,
+        citations: [],
+        answerPath: "not-in-document",
+        sourceLabel: "No document source used.",
+        queryDiagnostics: {
+          cleanedQuestion: retrieval.cleanedQuestion,
+          decompositionAttempted: retrieval.decompositionAttempted,
+          decomposed: retrieval.decomposed,
+          fallback: retrieval.fallback,
+          subQueries: retrieval.subQueries,
+          subQueryResults: retrieval.subQueryDiagnostics,
+        },
+        retrievalTrace: { ...retrieval.trace, answerModelCalled: false },
+      });
+    }
+
+    answerModelCalled = true;
+    const generated = await generateCitedDocumentAnswer({
+      question: retrieval.cleanedQuestion,
+      chunks: retrieval.chunks,
+      requestId,
+      signal: request.signal,
+      coveredSubQueries: retrieval.coveredSubQueries,
+      uncoveredSubQueries: retrieval.uncoveredSubQueries,
+    });
+
+    logStructuredEvent("rag.answer.completed", {
+      requestId,
+      originalQuestion: parsed.data.query,
+      cleanedQuestion: retrieval.cleanedQuestion,
+      intent: "document",
+      selectedMode:
+        generated.citations.length > 0 ? "document" : "not-in-document",
+      answerModelCalled,
+      citationCount: generated.citations.length,
+      status: "completed",
+      latencyMs: Date.now() - startedAt,
+    });
+    return Response.json({
+      ...generated,
+      answerPath:
+        generated.citations.length > 0 ? "document" : "not-in-document",
+      queryDiagnostics: {
+        cleanedQuestion: retrieval.cleanedQuestion,
+        decompositionAttempted: retrieval.decompositionAttempted,
+        decomposed: retrieval.decomposed,
+        fallback: retrieval.fallback,
+        subQueries: retrieval.subQueries,
+        subQueryResults: retrieval.subQueryDiagnostics,
+      },
+      retrievalTrace: {
+        ...retrieval.trace,
+        answerModelCalled: generated.retriedForCitations || generated.citations.length > 0,
+      },
+    });
+  } catch (error) {
+    logStructuredEvent("rag.answer.failed", {
+      requestId,
+      originalQuestion: parsed.data.query,
+      cleanedQuestion: cleanQuestionForRetrieval(parsed.data.query),
+      selectedMode: "error",
+      status: "failed",
+      latencyMs: Date.now() - startedAt,
+      userId,
+      errorType: error instanceof Error ? error.name : typeof error,
+      errorMessage: error instanceof Error ? error.message : String(error),
+      retrievalCompleted: retrievalTrace !== undefined,
+      answerModelCalled,
+    });
     return Response.json(
-      { error: "Unable to answer from your documents. Check server logs and retry." },
+      {
+        error: "Unable to answer from your documents. Check server logs and retry.",
+        requestId,
+        ...(retrievalTrace ? { retrievalTrace } : {}),
+      },
       { status: 503 },
     );
   }

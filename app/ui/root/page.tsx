@@ -1,13 +1,31 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { Check, FileText, Pencil, Send, ShieldAlert, Square, X } from "lucide-react";
+import {
+  Check,
+  FileText,
+  LoaderCircle,
+  Pencil,
+  Send,
+  ShieldAlert,
+  Square,
+  Trash2,
+  X,
+} from "lucide-react";
 import { useChat } from "@ai-sdk/react";
 import { authClient } from "@/lib/auth-client";
+import { getChatToolRiskClass } from "@/lib/chat-tool-risk";
+import { RuntimeLogsPanel } from "@/components/runtime-logs-panel";
+import type { RetrievalTrace } from "@/lib/rag/retrieval-trace";
+import { RetrievalTracePanel } from "@/components/retrieval-trace-panel";
+import {
+  claimApprovalDecision,
+  getApprovalResponsesForResume,
+  shouldSubmitApprovalResumeOnce,
+} from "@/lib/chat-approval-ui";
 import {
   DefaultChatTransport,
-  lastAssistantMessageIsCompleteWithApprovalResponses,
   type UIMessage,
 } from "ai";
 
@@ -35,24 +53,36 @@ type DocumentCitation = {
   sectionTitle: string | null;
 };
 
+type AnswerSourceInfo = {
+  mode: "document" | "not-in-document" | "general" | "unverified" | "error";
+  label: string;
+};
+
+type DocumentQueryDiagnostic = {
+  query: string;
+  passedThreshold: boolean;
+  candidateCount: number;
+  topCandidates: Array<{
+    rank: number;
+    chunkId: string;
+    pageNumber: number | null;
+    similarity: number;
+    rrfScore: number;
+  }>;
+};
+
 type ChatData = {
   "token-audit": TokenAuditMetrics;
   "document-citations": DocumentCitation[];
-};
-type ChatApprovalResponse = {
-  id: string;
-  approved: boolean;
-  reason?: string;
-  input?: unknown;
+  "document-retrieval-trace": RetrievalTrace;
+  "answer-source": AnswerSourceInfo;
+  "document-query-diagnostics": DocumentQueryDiagnostic[];
 };
 type ChatMessage = UIMessage<unknown, ChatData>;
 type ChatToolPart = Extract<
   ChatMessage["parts"][number],
   { type: `tool-${string}` }
 >;
-
-const defaultDeclineReason =
-  "Policy requires manager sign-off for amounts over ₹1,000.";
 
 function isToolPart(
   part: ChatMessage["parts"][number],
@@ -64,39 +94,68 @@ function partInput(part: ChatMessage["parts"][number]) {
   return isToolPart(part) && "input" in part ? part.input : undefined;
 }
 
+function hasVisibleAssistantContent(message: ChatMessage) {
+  return message.parts.some((part) => {
+    if (part.type === "text") return part.text.trim().length > 0;
+    if (part.type === "data-document-citations") return part.data.length > 0;
+    if (part.type === "data-document-query-diagnostics") {
+      return part.data.length > 0;
+    }
+    if (
+      part.type === "data-answer-source" ||
+      part.type === "data-document-retrieval-trace"
+    ) {
+      return true;
+    }
+    return isToolPart(part);
+  });
+}
+
 export default function ChatComponent() {
   const router = useRouter();
   const { data: authSession, isPending: isAuthPending } = authClient.useSession();
   const [input, setInput] = useState("");
+  const [generalMode, setGeneralMode] = useState(false);
+  const [isLogsOpen, setIsLogsOpen] = useState(true);
+  const [isClearingChat, setIsClearingChat] = useState(false);
   const [auditMetrics, setAuditMetrics] = useState<TokenAuditMetrics | null>(null);
   const [chatId, setChatId] = useState("");
   const [loadedOwnerKey, setLoadedOwnerKey] = useState<string | null>(null);
   const [restoreError, setRestoreError] = useState("");
   const [editingApprovalId, setEditingApprovalId] = useState<string | null>(null);
   const [editedInputs, setEditedInputs] = useState<Record<string, string>>({});
-  const [declineReason, setDeclineReason] = useState(defaultDeclineReason);
-  const [approvalResponses, setApprovalResponses] = useState<
-    ChatApprovalResponse[]
-  >([]);
+  const [declineReason, setDeclineReason] = useState("");
+  const [submittingApprovalIds, setSubmittingApprovalIds] = useState<Set<string>>(
+    () => new Set(),
+  );
+  const approvalResumeGateRef = useRef({ armed: false });
+  const submittedApprovalIdsRef = useRef(new Set<string>());
+  const chatScrollRef = useRef<HTMLDivElement>(null);
+  const shouldFollowChatRef = useRef(true);
   const transport = useMemo(
     () => new DefaultChatTransport<ChatMessage>({
       api: "/api/chat",
       prepareSendMessagesRequest: ({ messages }) => {
         const latestMessage = messages.at(-1);
+        const approvalResponses = getApprovalResponsesForResume(messages);
         if (
           approvalResponses.length > 0 &&
           latestMessage?.role === "assistant"
         ) {
           return {
-            body: { chatId, approvalResponses },
+            body: { chatId, approvalResponses, generalMode },
           };
         }
         return {
-          body: { chatId, ...(latestMessage ? { message: latestMessage } : {}) },
+          body: {
+            chatId,
+            generalMode,
+            ...(latestMessage ? { message: latestMessage } : {}),
+          },
         };
       },
     }),
-    [approvalResponses, chatId],
+    [chatId, generalMode],
   );
   const {
     messages,
@@ -108,12 +167,24 @@ export default function ChatComponent() {
     addToolApprovalResponse,
   } = useChat<ChatMessage>({
     transport,
-    sendAutomaticallyWhen: lastAssistantMessageIsCompleteWithApprovalResponses,
+    sendAutomaticallyWhen: ({ messages: currentMessages }) =>
+      shouldSubmitApprovalResumeOnce(
+        approvalResumeGateRef.current,
+        currentMessages,
+      ),
     onError: (err) => {
       console.error("UI Stream disconnect:", err);
+      approvalResumeGateRef.current.armed = false;
+      submittedApprovalIdsRef.current.clear();
+      setSubmittingApprovalIds(new Set());
+      setRestoreError(
+        "The approval decision could not be completed. Refresh the conversation and check its saved status before trying again.",
+      );
     },
     onFinish() {
-      setApprovalResponses([]);
+      approvalResumeGateRef.current.armed = false;
+      submittedApprovalIdsRef.current.clear();
+      setSubmittingApprovalIds(new Set());
     },
     onData(dataPart) {
       if (dataPart.type === "data-token-audit") {
@@ -121,6 +192,18 @@ export default function ChatComponent() {
       }
     },
   });
+
+  useEffect(() => {
+    const scrollContainer = chatScrollRef.current;
+    if (!scrollContainer) return;
+    const isGenerating = status === "submitted" || status === "streaming";
+    if (!shouldFollowChatRef.current && !isGenerating) return;
+
+    const frame = window.requestAnimationFrame(() => {
+      scrollContainer.scrollTop = scrollContainer.scrollHeight;
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [auditMetrics, messages, status]);
 
   useEffect(() => {
     if (isAuthPending) return;
@@ -166,6 +249,51 @@ export default function ChatComponent() {
     ),
   );
 
+  async function clearChat() {
+    if (!chatId || isLoading || isRestoring || isClearingChat) return;
+    if (
+      !window.confirm(
+        "Delete this chat and its saved conversation? This cannot be undone.",
+      )
+    ) {
+      return;
+    }
+
+    setIsClearingChat(true);
+    try {
+      const response = await fetch(
+        `/api/chat?chatId=${encodeURIComponent(chatId)}`,
+        { method: "DELETE" },
+      );
+      if (!response.ok) {
+        throw new Error(
+          response.status === 409
+            ? "A response is still running. Stop it before deleting this chat."
+            : "Unable to delete the saved conversation. Please try again.",
+        );
+      }
+
+      setMessages([]);
+      setInput("");
+      approvalResumeGateRef.current.armed = false;
+      submittedApprovalIdsRef.current.clear();
+      setSubmittingApprovalIds(new Set());
+      setEditedInputs({});
+      setEditingApprovalId(null);
+      setAuditMetrics(null);
+      setRestoreError("");
+      shouldFollowChatRef.current = true;
+    } catch (clearError) {
+      setRestoreError(
+        clearError instanceof Error
+          ? clearError.message
+          : "Unable to delete the saved conversation. Please try again.",
+      );
+    } finally {
+      setIsClearingChat(false);
+    }
+  }
+
   async function respondToApproval({
     approvalId,
     approved,
@@ -177,6 +305,27 @@ export default function ChatComponent() {
     reason?: string;
     editedInput?: unknown;
   }) {
+    const approvalIsPending = messages.some(
+      (message) =>
+        message.role === "assistant" &&
+        message.parts.some(
+          (part) =>
+            isToolPart(part) &&
+            part.state === "approval-requested" &&
+            part.approval.id === approvalId,
+        ),
+    );
+    if (!approvalIsPending) {
+      setRestoreError("This approval request is no longer pending.");
+      return;
+    }
+    if (!claimApprovalDecision(submittedApprovalIdsRef.current, approvalId)) {
+      return;
+    }
+
+    setSubmittingApprovalIds((current) => new Set(current).add(approvalId));
+    approvalResumeGateRef.current.armed = true;
+
     if (editedInput !== undefined) {
       setMessages((currentMessages) =>
         currentMessages.map((message) => ({
@@ -196,17 +345,6 @@ export default function ChatComponent() {
     }
 
     try {
-      setApprovalResponses((current) => [
-        ...current.filter(
-          (response) => response.id !== approvalId,
-        ),
-        {
-          id: approvalId,
-          approved,
-          ...(reason ? { reason } : {}),
-          ...(editedInput !== undefined ? { input: editedInput } : {}),
-        },
-      ]);
       await addToolApprovalResponse({
         id: approvalId,
         approved,
@@ -214,9 +352,13 @@ export default function ChatComponent() {
       });
       setEditingApprovalId(null);
     } catch (approvalError) {
-      setApprovalResponses((current) =>
-        current.filter((response) => response.id !== approvalId),
-      );
+      submittedApprovalIdsRef.current.delete(approvalId);
+      approvalResumeGateRef.current.armed = false;
+      setSubmittingApprovalIds((current) => {
+        const next = new Set(current);
+        next.delete(approvalId);
+        return next;
+      });
       setRestoreError(
         approvalError instanceof Error
           ? approvalError.message
@@ -226,68 +368,135 @@ export default function ChatComponent() {
   }
 
   return (
-    <div className="flex h-screen max-w-3xl flex-col mx-auto p-4">
-      <header className="mb-4 border-b py-4">
-        <div className="flex items-start justify-between gap-4">
+    <div className="relative flex h-dvh justify-center overflow-hidden bg-[#090c12]">
+      {isLogsOpen && (
+        <button
+          type="button"
+          onClick={() => setIsLogsOpen(false)}
+          aria-label="Close runtime logs"
+          className="fixed inset-0 z-20 bg-black/60 md:hidden"
+        />
+      )}
+      <main
+        className={`flex h-dvh min-w-0 flex-col gap-1 overflow-hidden px-4 pb-4 pt-3 text-slate-100 sm:px-6 ${
+          isLogsOpen
+            ? "w-full max-w-6xl flex-1"
+            : "mx-auto w-full max-w-6xl"
+        }`}
+      >
+      <header className="shrink-0 border-b border-slate-800 pb-4 pt-2">
+        <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
           <div>
-            <h1 className="text-xl font-bold">Groq + Next.js Streaming Chat</h1>
-            <p className="text-xs text-gray-500">
+            <h1 className="text-lg font-semibold tracking-tight sm:text-xl">
+              Groq + Next.js Streaming Chat
+            </h1>
+            <p className="mt-1 max-w-md text-xs leading-relaxed text-slate-400">
               Risky actions pause for your approval and resume from a saved chat.
             </p>
           </div>
-          <a
-            href="/logs"
-            className="inline-flex h-9 items-center gap-2 border border-gray-300 px-3 text-sm hover:bg-gray-100 dark:border-gray-700 dark:hover:bg-gray-800"
-          >
-            <FileText aria-hidden="true" className="h-4 w-4" />
-            Logs
-          </a>
-          {authSession && (
-            <a
-              href="/documents"
-              className="text-sm text-blue-600 hover:underline"
+          <div className="flex flex-col gap-3 sm:items-end">
+            <nav
+              aria-label="Primary navigation"
+              className="flex flex-wrap items-center gap-3 text-sm"
             >
-              Documents
-            </a>
-          )}
-          <div className="flex items-center gap-3 text-sm">
-            {isAuthPending ? (
-              <span className="text-gray-500" role="status">Checking session…</span>
-            ) : authSession ? (
-              <>
+              <button
+                type="button"
+                onClick={() => void clearChat()}
+                disabled={
+                  isLoading || isRestoring || !chatId || isClearingChat
+                }
+                aria-label="Clear chat"
+                className="inline-flex h-9 items-center gap-2 rounded-lg border border-red-900/70 px-3 text-red-200 transition-colors hover:bg-red-950/60 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <Trash2 aria-hidden="true" className="h-4 w-4" />
+                {isClearingChat ? "Clearing…" : "Clear chat"}
+              </button>
+              <button
+                type="button"
+                onClick={() => setIsLogsOpen((open) => !open)}
+                aria-controls="runtime-logs-drawer"
+                aria-expanded={isLogsOpen}
+                className="inline-flex h-9 items-center gap-2 rounded-lg border border-slate-700 px-3 text-slate-200 transition-colors hover:bg-slate-800"
+              >
+                <FileText aria-hidden="true" className="h-4 w-4" />
+                {isLogsOpen ? "Hide logs" : "Show logs"}
+              </button>
+              {authSession && (
                 <a
-                  href="/account/security"
-                  className="text-blue-600 hover:underline"
+                  href="/documents"
+                  className="text-slate-300 hover:text-white"
                 >
-                  Security
+                  Documents
                 </a>
-                <span className="hidden text-gray-500 sm:inline">
-                  {authSession.user.email}
+              )}
+              <div className="flex flex-wrap items-center gap-3 text-sm">
+                {isAuthPending ? (
+                  <span className="text-xs text-slate-400" role="status">
+                    Checking session…
+                  </span>
+                ) : authSession ? (
+                  <>
+                    <a
+                      href="/account/security"
+                      className="text-slate-300 hover:text-white"
+                    >
+                      Security
+                    </a>
+
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        try {
+                          const result = await authClient.signOut();
+                          if (result.error) {
+                            setRestoreError("Unable to sign out. Please try again.");
+                            return;
+                          }
+                          router.replace("/login");
+                        } catch {
+                          setRestoreError("Unable to sign out. Please try again.");
+                        }
+                      }}
+                      className="text-slate-300 hover:text-white"
+                    >
+                      Sign out
+                    </button>
+                    <span className="hidden max-w-48 truncate rounded-lg border border-slate-700 bg-white p-2 text-xs text-slate-700 lg:inline">
+                      {authSession.user.name ?? authSession.user.email}
+                    </span>
+                  </>
+                ) : (
+                  <a href="/login" className="text-slate-300 hover:text-white">
+                    Sign in
+                  </a>
+                )}
+              </div>
+            </nav>
+            <div className="max-w-lg text-xs leading-relaxed text-slate-400 sm:text-right bg-blue-900/50 p-2 rounded-lg border border-slate-700">
+              <p>
+                {generalMode
+                  ? "Document answers take priority; general knowledge is used only when no relevant document chunk is found."
+                  : "Document-grounded mode is active. Unsupported questions receive an explicit abstention."}
+                {!authSession && !generalMode &&
+                  " Sign in to ask questions about your documents."}
+              </p>
+              <label className="mt-1 flex items-start gap-2 sm:justify-end">
+                <input
+                  type="checkbox"
+                  checked={generalMode}
+                  onChange={(event) =>
+                    setGeneralMode(event.currentTarget.checked)
+                  }
+                  disabled={isLoading || pendingApproval}
+                  aria-label="Allow a general-knowledge fallback when the document does not cover it"
+                  className="mt-0.5 accent-blue-500"
+                />
+                <span>
+                  Allow a general-knowledge fallback when the document does not
+                  cover it
                 </span>
-                <button
-                  type="button"
-                  onClick={async () => {
-                    try {
-                      const result = await authClient.signOut();
-                      if (result.error) {
-                        setRestoreError("Unable to sign out. Please try again.");
-                        return;
-                      }
-                      router.replace("/login");
-                    } catch {
-                      setRestoreError("Unable to sign out. Please try again.");
-                    }
-                  }}
-                  className="text-blue-600 hover:underline"
-                >
-                  Sign out
-                </button>
-              </>
-            ) : (
-              <a href="/login" className="text-blue-600 hover:underline">
-                Sign in
-              </a>
-            )}
+              </label>
+            </div>
           </div>
         </div>
       </header>
@@ -296,7 +505,7 @@ export default function ChatComponent() {
         <section
           aria-label="Latest request token metrics"
           aria-live="polite"
-          className="mb-4 grid grid-cols-2 gap-x-6 gap-y-1 border-b pb-3 text-xs text-gray-600 dark:text-gray-400 sm:grid-cols-3"
+          className="grid shrink-0 grid-cols-2 gap-x-4 gap-y-1 rounded-xl border border-slate-800 bg-slate-900/70 p-3 text-xs text-slate-400 sm:grid-cols-3"
         >
           <span>
             Input: {auditMetrics.inputTokens ?? auditMetrics.estimatedInputTokens ?? "N/A"}
@@ -316,13 +525,34 @@ export default function ChatComponent() {
         </section>
       )}
 
-      <div className="flex-1 space-y-4 overflow-y-auto pr-2">
+      <div
+        ref={chatScrollRef}
+        onScroll={(event) => {
+          const element = event.currentTarget;
+          shouldFollowChatRef.current =
+            element.scrollHeight - element.scrollTop - element.clientHeight < 48;
+        }}
+        className="chat-scroll min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain py-2"
+      >
         {isRestoring && (
-          <p className="text-sm text-gray-500" role="status">
-            Loading saved conversation…
-          </p>
+          <div
+            className="inline-flex items-center gap-2 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-slate-300"
+            role="status"
+          >
+            <LoaderCircle
+              aria-hidden="true"
+              className="h-4 w-4 animate-spin text-blue-400 motion-reduce:animate-none"
+            />
+            Loading conversation
+          </div>
         )}
-        {messages.map((message) => (
+        {messages
+          .filter(
+            (message) =>
+              message.role !== "assistant" ||
+              hasVisibleAssistantContent(message),
+          )
+          .map((message) => (
           <div
             key={message.id}
             className={`flex ${
@@ -330,10 +560,10 @@ export default function ChatComponent() {
             }`}
           >
             <div
-              className={`max-w-[90%] rounded-lg p-3 text-sm ${
+              className={`max-w-[92%] rounded-2xl px-4 py-3 text-sm leading-relaxed shadow-sm sm:max-w-[85%] ${
                 message.role === "user"
                   ? "bg-blue-600 text-white"
-                  : "bg-gray-100 text-gray-800 dark:bg-gray-800 dark:text-gray-200"
+                  : "border border-slate-700/80 bg-slate-800/90 text-slate-100"
               }`}
             >
               {message.parts.map((part, index) => {
@@ -355,11 +585,11 @@ export default function ChatComponent() {
                   return (
                     <section
                       key={`${message.id}-document-citations`}
-                      className="mt-3 border-t border-gray-300 pt-2 text-xs dark:border-gray-600"
+                      className="mt-3 border-t border-slate-600 pt-2 text-xs"
                       aria-label="Document citations"
                     >
                       <h3 className="mb-1 font-semibold">Sources</h3>
-                      <ol className="space-y-1">
+                      <ul className="list-none space-y-1">
                         {part.data.map((citation) => (
                           <li key={`${citation.id}-${citation.chunkId}`}>
                             <span className="font-medium">[{citation.id}]</span>{" "}
@@ -370,8 +600,66 @@ export default function ChatComponent() {
                               ` · ${citation.sectionTitle}`}
                           </li>
                         ))}
-                      </ol>
+                      </ul>
                     </section>
+                  );
+                }
+
+                if (part.type === "data-answer-source") {
+                  if (message.role !== "assistant") return null;
+                  return (
+                    <p
+                      key={`${message.id}-answer-source`}
+                      className="mt-2 border-t border-slate-600 pt-2 text-xs text-slate-400"
+                    >
+                      Source: {part.data.label}
+                    </p>
+                  );
+                }
+
+                if (part.type === "data-document-query-diagnostics") {
+                  if (message.role !== "assistant") return null;
+                  return (
+                    <details
+                      key={`${message.id}-document-query-diagnostics`}
+                      className="mt-2 rounded-lg border border-slate-600 p-3 text-xs"
+                    >
+                      <summary className="cursor-pointer font-medium">
+                        Query decomposition and relevance
+                      </summary>
+                      <ol className="mt-2 space-y-2">
+                        {part.data.map((diagnostic, queryIndex) => (
+                          <li key={`${queryIndex}-${diagnostic.query}`}>
+                            <p>
+                              {diagnostic.passedThreshold
+                                ? "Covered"
+                                : "Not covered"}{" "}
+                              · {diagnostic.query}
+                            </p>
+                            <ol className="ml-4 list-decimal">
+                              {diagnostic.topCandidates.map((candidate) => (
+                                <li key={candidate.chunkId}>
+                                  #{candidate.rank} · Page{" "}
+                                  {candidate.pageNumber ?? "unknown"} ·
+                                  similarity {candidate.similarity.toFixed(3)} ·
+                                  RRF {candidate.rrfScore.toFixed(6)}
+                                </li>
+                              ))}
+                            </ol>
+                          </li>
+                        ))}
+                      </ol>
+                    </details>
+                  );
+                }
+
+                if (part.type === "data-document-retrieval-trace") {
+                  if (message.role !== "assistant") return null;
+                  return (
+                    <RetrievalTracePanel
+                      key={`${message.id}-document-retrieval-trace`}
+                      trace={part.data}
+                    />
                   );
                 }
 
@@ -383,11 +671,12 @@ export default function ChatComponent() {
                   "approval" in part ? part.approval : undefined;
                 const isAwaitingApproval =
                   part.state === "approval-requested" && approval != null;
+                const riskClass = getChatToolRiskClass(toolName);
 
                 return (
                   <section
                     key={`${message.id}-${part.toolCallId}`}
-                    className="mt-3 min-w-64 rounded-md border border-gray-300 bg-white p-3 text-gray-800 dark:border-gray-600 dark:bg-gray-900 dark:text-gray-100"
+                    className="mt-3 min-w-64 rounded-lg border border-slate-600 bg-slate-900 p-3 text-slate-100"
                     aria-label={`Tool ${toolName}`}
                   >
                     <div className="flex items-center gap-2 font-semibold">
@@ -395,8 +684,11 @@ export default function ChatComponent() {
                         <ShieldAlert className="h-4 w-4 text-amber-600" />
                       )}
                       <span>{toolName}</span>
+                      <span className="text-xs font-normal text-slate-400">
+                        Risk: {riskClass.replaceAll("-", " ")}
+                      </span>
                       {isAwaitingApproval && (
-                        <span className="ml-auto text-xs text-amber-700 dark:text-amber-400">
+                        <span className="ml-auto text-xs text-amber-400">
                           Approval required
                         </span>
                       )}
@@ -428,12 +720,15 @@ export default function ChatComponent() {
                                 }))
                               }
                               rows={5}
-                              className="w-full rounded border border-gray-300 bg-transparent p-2 font-mono text-xs dark:border-gray-700"
+                              className="w-full rounded-lg border border-slate-600 bg-slate-950 p-2 font-mono text-xs text-slate-100"
                             />
                             <div className="flex flex-wrap gap-2">
                               <button
                                 type="button"
-                                disabled={isLoading}
+                                disabled={
+                                  isLoading ||
+                                  submittingApprovalIds.has(approval.id)
+                                }
                                 onClick={() => {
                                   try {
                                     const nextInput = JSON.parse(
@@ -459,7 +754,7 @@ export default function ChatComponent() {
                               <button
                                 type="button"
                                 onClick={() => setEditingApprovalId(null)}
-                                className="inline-flex items-center gap-1 rounded border border-gray-300 px-3 py-1.5 text-xs dark:border-gray-600"
+                                className="inline-flex items-center gap-1 rounded-lg border border-slate-600 px-3 py-1.5 text-xs transition-colors hover:bg-slate-800"
                               >
                                 <X className="h-3.5 w-3.5" />
                                 Cancel
@@ -472,21 +767,25 @@ export default function ChatComponent() {
                               className="block text-xs font-medium"
                               htmlFor={`decline-reason-${approval.id}`}
                             >
-                              If rejecting, tell the assistant why
+                              Optional note for this decision
                             </label>
                             <textarea
                               id={`decline-reason-${approval.id}`}
                               value={declineReason}
+                              placeholder="Optional"
                               onChange={(event) =>
                                 setDeclineReason(event.currentTarget.value)
                               }
                               rows={2}
-                              className="w-full rounded border border-gray-300 bg-transparent p-2 text-xs dark:border-gray-700"
+                              className="w-full rounded-lg border border-slate-600 bg-slate-950 p-2 text-xs text-slate-100"
                             />
                             <div className="flex flex-wrap gap-2">
                               <button
                                 type="button"
-                                disabled={isLoading}
+                                disabled={
+                                  isLoading ||
+                                  submittingApprovalIds.has(approval.id)
+                                }
                                 onClick={() =>
                                   void respondToApproval({
                                     approvalId: approval.id,
@@ -501,19 +800,26 @@ export default function ChatComponent() {
                               <button
                                 type="button"
                                 onClick={() => setEditingApprovalId(approval.id)}
-                                className="inline-flex items-center gap-1 rounded border border-gray-300 px-3 py-1.5 text-xs dark:border-gray-600"
+                                className="inline-flex items-center gap-1 rounded-lg border border-slate-600 px-3 py-1.5 text-xs transition-colors hover:bg-slate-800"
                               >
                                 <Pencil className="h-3.5 w-3.5" />
                                 Edit
                               </button>
                               <button
                                 type="button"
-                                disabled={isLoading || !declineReason.trim()}
+                                disabled={
+                                  isLoading ||
+                                  submittingApprovalIds.has(approval.id)
+                                }
                                 onClick={() =>
                                   void respondToApproval({
                                     approvalId: approval.id,
                                     approved: false,
-                                    reason: `User declined: ${declineReason.trim()}`,
+                                    ...(declineReason.trim()
+                                      ? {
+                                          reason: `User declined: ${declineReason.trim()}`,
+                                        }
+                                      : {}),
                                   })
                                 }
                                 className="inline-flex items-center gap-1 rounded bg-red-600 px-3 py-1.5 text-xs text-white disabled:opacity-50"
@@ -542,10 +848,25 @@ export default function ChatComponent() {
               })}
             </div>
           </div>
-        ))}
+          ))}
+
+        {isLoading && (
+          <div className="flex justify-start">
+            <div
+              className="inline-flex items-center gap-2 rounded-xl border border-slate-700 bg-slate-800/90 px-3 py-2 text-xs text-slate-300"
+              role="status"
+            >
+              <LoaderCircle
+                aria-hidden="true"
+                className="h-4 w-4 animate-spin text-blue-400 motion-reduce:animate-none"
+              />
+              Thinking
+            </div>
+          </div>
+        )}
 
         {(error || restoreError) && (
-          <div className="rounded-lg bg-red-100 p-3 text-sm text-red-700 dark:bg-red-950 dark:text-red-300">
+          <div className="rounded-xl border border-red-900/70 bg-red-950/60 p-3 text-sm text-red-200">
             {restoreError || "Stream connection failed. Please try again."}
           </div>
         )}
@@ -555,22 +876,24 @@ export default function ChatComponent() {
         onSubmit={(event) => {
           event.preventDefault();
           const text = input.trim();
-          if (!text || isLoading || isRestoring || pendingApproval || !chatId) {
+          if (
+            !text ||
+            isLoading ||
+            isRestoring ||
+            isClearingChat ||
+            pendingApproval ||
+            !chatId
+          ) {
             return;
           }
           setAuditMetrics(null);
           setRestoreError("");
+          shouldFollowChatRef.current = true;
           void sendMessage({ text });
           setInput("");
         }}
-        className="mt-2 flex flex-col gap-2 border-t pt-4"
+        className="shrink-0 border-t border-slate-800 pt-3"
       >
-        <p className="text-xs text-gray-500">
-          JavaScript questions use your indexed documents and citations; other
-          questions use general chat.
-          {!authSession &&
-            " Sign in to get document-based answers to JavaScript questions."}
-        </p>
         <div className="flex gap-2">
           <input
             value={input}
@@ -580,15 +903,15 @@ export default function ChatComponent() {
                 ? "Respond to the pending action above"
                 : "Ask Groq something..."
             }
-            disabled={isRestoring || pendingApproval}
-            className="flex-1 rounded-lg border border-gray-300 bg-transparent px-4 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:opacity-60 dark:border-gray-700"
+            disabled={isRestoring || isClearingChat || pendingApproval}
+            className="min-w-0 flex-1 rounded-xl border border-slate-700 bg-slate-900/70 px-4 py-3 text-sm text-slate-100 placeholder:text-slate-500 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/30 disabled:opacity-60"
           />
 
           {isLoading ? (
             <button
               type="button"
               onClick={stop}
-              className="flex min-w-[40px] items-center justify-center rounded-lg bg-red-500 p-2 text-white transition-colors hover:bg-red-600"
+              className="flex min-w-[44px] items-center justify-center rounded-xl bg-red-500 p-3 text-white transition-colors hover:bg-red-600"
               title="Stop generation"
             >
               <Square className="h-4 w-4 fill-current" />
@@ -596,8 +919,14 @@ export default function ChatComponent() {
           ) : (
             <button
               type="submit"
-              disabled={!input.trim() || isRestoring || pendingApproval || !chatId}
-              className="flex min-w-[40px] items-center justify-center rounded-lg bg-blue-600 p-2 text-white transition-colors hover:bg-blue-700 disabled:opacity-50"
+              disabled={
+                !input.trim() ||
+                isRestoring ||
+                isClearingChat ||
+                pendingApproval ||
+                !chatId
+              }
+              className="flex min-w-[44px] items-center justify-center rounded-xl bg-blue-600 p-3 text-white transition-colors hover:bg-blue-500 disabled:cursor-not-allowed disabled:opacity-50"
               title="Send message"
             >
               <Send className="h-4 w-4" />
@@ -605,6 +934,21 @@ export default function ChatComponent() {
           )}
         </div>
       </form>
+      </main>
+      <aside
+        id="runtime-logs-drawer"
+        aria-label="Runtime logs drawer"
+        className={
+          isLogsOpen
+            ? "fixed inset-y-0 right-0 z-30 h-dvh w-[min(26rem,calc(100vw-1.5rem))] border-l border-slate-800 shadow-2xl md:static md:h-dvh md:w-[22rem] md:shrink-0"
+            : "hidden"
+        }
+      >
+        <RuntimeLogsPanel
+          isOpen={isLogsOpen}
+          onClose={() => setIsLogsOpen(false)}
+        />
+      </aside>
     </div>
   );
 }

@@ -263,6 +263,31 @@ test("a timed-out execution aborts its signal and retries within the limit", asy
   assert.equal(executions, 2);
 });
 
+test("per-tool timeouts override the shared timeout", async () => {
+  const executeTool = createAgentToolExecutor(() => {}, {
+    timeoutMs: 100,
+    timeoutMsByTool: { short: 5 },
+    maxRetries: 0,
+  });
+  const result = await executeTool(
+    "short",
+    {},
+    ({ signal }) =>
+      new Promise<string>((_, reject) => {
+        signal.addEventListener("abort", () => reject(signal.reason), {
+          once: true,
+        });
+      }),
+  );
+
+  assert.deepEqual(result, {
+    ok: false,
+    error: "Tool execution timed out after 5 ms.",
+    code: "timeout",
+    retryable: true,
+  });
+});
+
 test("oversized tool results are compacted to a bounded preview", async () => {
   const executeTool = createAgentToolExecutor(() => {}, {
     maxOutputTokens: 64,
@@ -302,4 +327,45 @@ test("fault-injection mode and probability can be controlled per run", async () 
     ),
     undefined,
   );
+});
+
+test("malformed JSON and unknown-tool injections return safe non-retryable failures", async () => {
+  for (const [mode, expectedCode] of [
+    ["malformed-json", "malformed-json"],
+    ["unknown-tool", "unknown-tool"],
+  ] as const) {
+    let executions = 0;
+    const events: string[] = [];
+    const injectFault = getToolFaultInjectorFromEnv(
+      { AGENT_FAULT_MODE: mode, AGENT_FAULT_RATE: "1" },
+      () => 0,
+    );
+    assert.ok(injectFault);
+    const executeTool = createAgentToolExecutor(() => {}, {
+      injectFault,
+      backoffBaseMs: 0,
+      jitterMs: 0,
+      sleep: async () => {},
+      onEvent: ({ type }) => events.push(type),
+    });
+
+    const result = await executeTool("search_notes", { query: "meeting" }, () => {
+      executions += 1;
+      return searchNotes("meeting");
+    });
+
+    assert.deepEqual(result, {
+      ok: false,
+      error:
+        expectedCode === "malformed-json"
+          ? "Simulated malformed tool JSON."
+          : 'Simulated call to nonexistent tool "__missing_tool__".',
+      code: expectedCode,
+      retryable: false,
+    });
+    assert.equal(executions, 0);
+    assert.equal(events.filter((event) => event === "retry").length, 0);
+    assert.equal(events.filter((event) => event === "failed").length, 1);
+    assert.doesNotMatch(JSON.stringify(result), /(?:Error:|at\s+\S+\s+\()/);
+  }
 });

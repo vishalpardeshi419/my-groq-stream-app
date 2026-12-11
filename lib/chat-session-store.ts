@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import type { UIMessage } from "ai";
 import { type QueryResultRow } from "pg";
 import { getDatabasePool } from "@/lib/database";
+import { isRecordUpdateNoop, updateRecord } from "@/lib/agent-tools";
 
 export type PendingToolCall = {
   approvalId: string;
@@ -56,6 +57,13 @@ export class DuplicateChatRequestError extends Error {
   constructor() {
     super("This chat request has already been accepted.");
     this.name = "DuplicateChatRequestError";
+  }
+}
+
+export class ChatSessionRunningError extends Error {
+  constructor() {
+    super("A response is still running for this chat.");
+    this.name = "ChatSessionRunningError";
   }
 }
 
@@ -129,7 +137,7 @@ function expectUserMessage(message: UIMessage) {
 }
 
 function prepareMessageTransition(
-  session: Pick<ChatSession, "messages" | "stepCount" | "runTokenCount" | "status"> | null,
+  session: Pick<ChatSession, "messages" | "pendingToolCalls" | "stepCount" | "runTokenCount" | "status"> | null,
   message: UIMessage,
 ): SessionTransition {
   expectUserMessage(message);
@@ -150,6 +158,74 @@ function prepareMessageTransition(
 
   if (session.status === "running") {
     throw new Error("This chat session is already processing a request.");
+  }
+  if (session.status === "awaiting_approval") {
+    const pendingToolCalls =
+      "pendingToolCalls" in session
+        ? session.pendingToolCalls
+        : [];
+    const staleNoOpCalls = pendingToolCalls.filter((pendingToolCall) => {
+      if (pendingToolCall.toolName !== "update_record") return false;
+      if (!pendingToolCall.input || typeof pendingToolCall.input !== "object") {
+        return false;
+      }
+      const input = pendingToolCall.input as {
+        record_id?: unknown;
+        patch?: unknown;
+      };
+      if (
+        typeof input.record_id !== "string" ||
+        !input.patch ||
+        typeof input.patch !== "object"
+      ) {
+        return false;
+      }
+      return isRecordUpdateNoop(
+        input.record_id,
+        input.patch as Parameters<typeof isRecordUpdateNoop>[1],
+      );
+    });
+
+    if (
+      pendingToolCalls.length === 0 ||
+      staleNoOpCalls.length !== pendingToolCalls.length
+    ) {
+      throw new Error("This chat session is not ready for a new message.");
+    }
+
+    const sanitizedMessages = structuredClone(session.messages);
+    for (const staleCall of staleNoOpCalls) {
+      const input = staleCall.input as {
+        record_id: string;
+        patch: Parameters<typeof isRecordUpdateNoop>[1];
+      };
+      const output = updateRecord(input.record_id, input.patch);
+      for (const savedMessage of sanitizedMessages) {
+        if (savedMessage.role !== "assistant") continue;
+        for (let partIndex = 0; partIndex < savedMessage.parts.length; partIndex += 1) {
+          const part = savedMessage.parts[partIndex];
+          if (
+            isToolPart(part) &&
+            part.toolCallId === staleCall.toolCallId &&
+            part.state === "approval-requested"
+          ) {
+            savedMessage.parts[partIndex] = {
+              type: part.type,
+              toolCallId: part.toolCallId,
+              state: "output-available",
+              input: part.input,
+              output,
+            };
+          }
+        }
+      }
+    }
+
+    return {
+      messages: [...sanitizedMessages, message],
+      stepCount: 0,
+      runTokenCount: 0,
+    };
   }
   if (session.status !== "ready") {
     throw new Error("This chat session is not ready for a new message.");
@@ -269,6 +345,44 @@ export async function getChatSession(chatId: string, userId: string | null) {
   );
 
   return result.rows[0] ? toChatSession(result.rows[0]) : null;
+}
+
+export async function deleteChatSession(
+  chatId: string,
+  userId: string | null,
+) {
+  const client = await getDatabasePool().connect();
+
+  try {
+    await client.query("BEGIN");
+    const result = await client.query<{ status: ChatSession["status"] }>(
+      `SELECT status
+       FROM chat_agent_sessions
+       WHERE chat_id = $1 AND user_id IS NOT DISTINCT FROM $2
+       FOR UPDATE`,
+      [chatId, userId],
+    );
+    const session = result.rows[0];
+
+    if (session?.status === "running") {
+      throw new ChatSessionRunningError();
+    }
+
+    if (session) {
+      await client.query(
+        `DELETE FROM chat_agent_sessions
+         WHERE chat_id = $1 AND user_id IS NOT DISTINCT FROM $2`,
+        [chatId, userId],
+      );
+    }
+
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
 }
 
 export async function beginChatRun<T>(

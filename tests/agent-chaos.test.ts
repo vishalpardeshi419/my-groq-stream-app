@@ -192,9 +192,22 @@ test("ten Day 18-style tool and approval scenarios recover without stack traces"
           name: "TimeoutError",
         });
       }
+      if (toolName === "get_recent_usage" && attempt === 1) {
+        return Object.assign(new SyntaxError("Simulated malformed tool JSON."), {
+          code: "malformed-json",
+          retryable: false,
+        });
+      }
+      if (toolName === "search_refund_policy" && attempt === 1) {
+        return Object.assign(
+          new Error('Simulated call to nonexistent tool "__missing_tool__".'),
+          { code: "unknown-tool", retryable: false },
+        );
+      }
       return undefined;
     },
-    onEvent: ({ type, toolName }) => trace.push(`${toolName}:${type}`),
+    onEvent: ({ type, toolName, code }) =>
+      trace.push(`${toolName}:${type}${code ? `:${code}` : ""}`),
   });
 
   const tasks: ChaosTask[] = [
@@ -296,9 +309,11 @@ test("ten Day 18-style tool and approval scenarios recover without stack traces"
       typeof notesResult === "object" &&
       "toolOutputTruncated" in notesResult,
   );
-  assert.equal(trace.includes("get_time:retry"), true);
-  assert.equal(trace.includes("get_weather:retry"), true);
-  assert.equal(trace.includes("search_notes:compacted"), true);
+  assert.equal(trace.includes("get_time:retry:http-500"), true);
+  assert.equal(trace.includes("get_weather:retry:timeout"), true);
+  assert.equal(trace.includes("search_notes:compacted:output-truncated"), true);
+  assert.equal(trace.includes("get_recent_usage:failed:malformed-json"), true);
+  assert.equal(trace.includes("search_refund_policy:failed:unknown-tool"), true);
   const declinedApproval = taskResults.get("declined refund approval");
   assert.ok(
     declinedApproval &&
