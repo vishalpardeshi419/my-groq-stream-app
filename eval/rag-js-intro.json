@@ -1,0 +1,117 @@
+{
+  "source": "pdf/js-intro.pdf",
+  "sourceAttribution": "JavaScript Basics, based on jQuery Fundamentals by Rebecca Murphey; Creative Commons Attribution-Share Alike 3.0 US.",
+  "topK": 5,
+  "chunkSizes": [300, 500, 800],
+  "questions": [
+    {
+      "id": "comparison-operators",
+      "question": "How do JavaScript's loose and strict equality operators differ?",
+      "expectedPages": [6],
+      "answerClaimGroups": [
+        ["type coercion", "coercion", "coerces", "converts types"],
+        ["value and type", "same type", "strict equality", "does not coerce"]
+      ]
+    },
+    {
+      "id": "comparison-coercion-example",
+      "question": "Why can 1 == '1' be true while 1 === '1' is false?",
+      "expectedPages": [6],
+      "answerClaimGroups": [
+        ["==", "loose equality", "type coercion", "coerces"],
+        ["===", "strict equality", "same type", "does not coerce"]
+      ]
+    },
+    {
+      "id": "logical-operator-values",
+      "question": "What value do JavaScript's || and && operators return?",
+      "expectedPages": [5, 6],
+      "answerClaimGroups": [
+        ["first truthy operand", "first truthy", "neither is truthy"],
+        ["first false operand", "first falsy", "both are truthy"]
+      ]
+    },
+    {
+      "id": "string-number-addition",
+      "question": "What happens when JavaScript adds the number 1 to the string '2', and how can the string be converted?",
+      "expectedPages": [5],
+      "answerClaimGroups": [
+        ["12", "concatenates"],
+        ["number(", "number constructor", "unary plus"]
+      ]
+    },
+    {
+      "id": "truthy-falsy-values",
+      "question": "Name some JavaScript values that are falsy and some that are truthy.",
+      "expectedPages": [7],
+      "answerClaimGroups": [
+        ["0", "zero"],
+        ["empty string", "\"\""],
+        ["null", "undefined", "nan"],
+        ["empty array", "empty object", "non-zero number"]
+      ]
+    },
+    {
+      "id": "ternary-operator",
+      "question": "How does the JavaScript ternary operator choose a value?",
+      "expectedPages": [7],
+      "answerClaimGroups": [
+        ["condition", "tests a condition"],
+        ["true", "false"],
+        ["if the condition is true", "otherwise"]
+      ]
+    },
+    {
+      "id": "do-while-loop",
+      "question": "What is the key difference between a do-while loop and a while loop?",
+      "expectedPages": [9],
+      "answerClaimGroups": [
+        ["at least once", "at least one time", "once"],
+        ["before the condition", "before testing the condition", "before the condition is tested"]
+      ]
+    },
+    {
+      "id": "break-and-continue",
+      "question": "In a JavaScript loop, what is the difference between break and continue?",
+      "expectedPages": [10],
+      "answerClaimGroups": [
+        ["stop the loop", "terminates the loop", "exits the loop"],
+        ["next iteration", "skip the rest", "skips the remaining body"]
+      ]
+    },
+    {
+      "id": "arrays",
+      "question": "How are JavaScript arrays indexed, and can they contain different types?",
+      "expectedPages": [11],
+      "answerClaimGroups": [
+        ["zero-indexed", "zero based"],
+        ["multiple types", "different types", "other arrays"]
+      ]
+    },
+    {
+      "id": "typeof-null-array",
+      "question": "What does typeof return for null and for an array according to the document?",
+      "expectedPages": [14],
+      "answerClaimGroups": [
+        ["typeof null", "null is object"],
+        ["array is object", "typeof array"]
+      ]
+    },
+    {
+      "id": "closure-captured-value",
+      "question": "What does the closure example print after the outer function changes foo to 'world'?",
+      "expectedPages": [17],
+      "answerClaimGroups": [
+        ["world"],
+        ["closure", "inner function"]
+      ]
+    },
+    {
+      "id": "unsupported-async-await",
+      "question": "How does the document explain JavaScript async/await?",
+      "expectedPages": [],
+      "answerClaimGroups": [],
+      "mustAbstain": true
+    }
+  ]
+}

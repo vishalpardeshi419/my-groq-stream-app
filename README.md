@@ -22,12 +22,14 @@ the authentication/email values described below.
 ```env
 GROQ_API_KEY=your_groq_api_key
 OPENWEATHER_API_KEY=your_openweather_api_key
-# Optional. Enables cross-provider fallback after Groq transient failures.
+# Optional. Enables cross-provider fallback when Groq retries would exceed the request budget.
 OPENAI_API_KEY=your_openai_api_key
 # Optional. Defaults to gpt-4.1-mini when OPENAI_API_KEY is set.
 OPENAI_FALLBACK_MODEL=gpt-4.1-mini
 # Optional. Defaults to 120000 input tokens.
 MAX_INPUT_TOKENS=120000
+# Optional. Defaults to 7000 input tokens for Groq's 8000-token TPM tier.
+GROQ_MAX_INPUT_TOKENS=7000
 # Optional. Enables raw prompt and response logging; keep disabled in production by default.
 LLM_LOG_CONTENT=false
 # Required for document upload and search embeddings; keep server-side only.
@@ -147,29 +149,141 @@ to `eng`. OCR has a two-minute processing timeout and does not send documents
 to an OCR service. Each account's documents and search results are scoped to
 its verified server-side session.
 
-Use **Search indexed chunks** to inspect cosine-similarity matches, or **Ask your
-documents** to run the baseline retrieval-augmented answer flow. Questions use
-the same Gemini query embedding model as search, retrieve the five closest
-chunks, and ask the existing Groq model to answer only from those excerpts. The
-answer prompt requires citations such as `[1]` and abstention when the excerpts
-do not contain an answer. Citation labels map back to the source file, page, and
-section metadata; unsupported citation labels are discarded. Retrieval and
-citations are scoped to the signed-in user's documents.
+Use **Search indexed chunks** to inspect hybrid-ranked matches, or **Ask your
+documents** to run the retrieval-augmented answer flow. Questions use
+the same Gemini query embedding model as search. Retrieval now takes up to 20
+vector-ranked and 20 PostgreSQL full-text-ranked candidates, combines their
+ranks with reciprocal-rank fusion, and returns the best five chunks. The
+keyword branch uses PostgreSQL `ts_rank_cd` with the `simple` text-search
+configuration; this is full-text keyword ranking, not a dedicated BM25 engine.
+Compound, comparison, and multi-question prompts are decomposed into at most
+four standalone sub-queries before retrieval. Each sub-query uses the existing
+hybrid search independently; results are deduplicated and merged, with one
+above-threshold chunk reserved for every covered sub-query. A cosine-similarity
+threshold of `0.55` determines document coverage. The answer model sees only
+the merged, relevant excerpts, must cite factual claims, and identifies
+uncovered parts. Citation labels map back to source file, page, and section
+metadata; answers with missing or invalid citations are retried once with
+stricter instructions and are not treated as verified if they still fail.
+Retrieval and citations are scoped to the signed-in user's documents.
 
-For a manual baseline check, upload a document with known facts and ask one
-question whose answer is explicit in the document, then ask about a fact that is
-absent. Confirm that the first answer cites the matching source and page, and
-that the second says "I don't know based on the documents I can access." This is
-a prompt-based baseline rather than a formal evaluation set; hybrid retrieval
-and reranking are not included. Changing the embedding model or vector
-dimensions requires re-embedding stored documents and updating the matching
-database schema.
+After a document-grounded answer, expand **How retrieval selected this answer**
+to inspect the original and search queries, vector candidates and cosine
+similarities, full-text candidates and `ts_rank_cd` scores, RRF ranks/scores,
+and whether reranking was enabled. **Exact document context sent to Groq**
+shows the labeled excerpts placed in the system prompt. The
+`rag.retrieval.completed` server event logs candidate IDs, ranks, scores, and
+feature flags, but omits document content. `rag.question.plan` and
+`rag.question.retrieval` include the original and cleaned question,
+decomposition decision and output, sub-queries, per-query coverage, and their
+top scores for threshold tuning. If answer
+generation fails after retrieval completes, the document workspace still shows
+this trace beside the error and provides a request ID; the server's
+`rag.answer.failed` event includes the internal error message for diagnosis.
+
+Run `npm run db:migrate` after updating to apply migration 005, which adds the
+generated full-text search vector and its GIN index. Existing chunk content and
+Gemini embeddings are retained.
+
+The checked-in retrieval eval uses three synthetic, pre-ranked candidate-list
+cases to verify that RRF can recover exact-identifier matches while retaining a
+vector-only semantic match. It tests the fusion logic, not live PostgreSQL
+ranking, Gemini embeddings, Groq answer correctness, or end-to-end latency.
+Curate representative questions with expected source chunks before using these
+fixture results to make production-quality claims. Reranking, query rewriting,
+and chunk-size tuning have not been evaluated or changed. Changing the embedding
+model or vector dimensions requires re-embedding stored documents and updating
+the matching database schema.
+
+| Variant | Retrieval hit rate@3 | Answer correctness | Latency | Verdict |
+| --- | ---: | --- | --- | --- |
+| Vector-only baseline | 1/3 (33%) | Not measured; no LLM evaluation | Not measured; no DB/API calls | Baseline on synthetic candidates |
+| + PostgreSQL full-text + vector RRF | 3/3 (100%) | Not measured; retrieved evidence only | Not measured; no DB/API calls | Better exact-identifier coverage in this fixture |
+| + Reranker | Not covered by this synthetic fusion fixture | Not measured | Not measured | See the live experiment runner below |
+
+### RAG improvement experiments
+
+`npm run rag:eval` runs a separate live evaluation against the supplied
+`pdf/js-intro.pdf` and the 12 curated cases in `eval/rag-js-intro.json`. It
+compares vector-only retrieval, current hybrid RRF, hybrid plus reranking,
+hybrid plus query rewriting, and 300/500/800-token chunk sizes one at a time.
+The runner uses Gemini embeddings and Groq answers, creates temporary PostgreSQL
+tables inside a transaction, and rolls the transaction back; it does not write
+to a user's indexed documents. It prints retrieval hit rate, phrase-rubric
+answer correctness, citation-page accuracy, and median query latency. The
+answer score is a deterministic check against the case's required claim phrases,
+not a human or model judge.
+
+Run a short trial with:
+
+```bash
+npm run rag:eval -- --limit=3 --delay-ms=20000
+```
+
+The delay defaults to 10 seconds between external Gemini and Groq requests,
+including embedding requests and provider retries, to help stay within provider
+rate limits. Use `--delay-ms=0` to disable pacing. Configured pacing is excluded
+from reported latency. The evaluator caches document chunks and embeddings by
+chunk size, so variants at the same size reuse them. Logs report the active
+variant, document embedding API calls, cached embedding reuses, and retry
+attempts. Omit `--limit` to run all cases; at the default pacing, the full run
+may take 30 minutes or more depending on chunk counts and retries. Results from
+this single PDF are a local experiment, not a general benchmark.
+
+Add `--trace` to print one `rag.eval.retrieval.trace` JSON event per evaluated
+question and variant. Each event shows the original and search queries, vector
+and full-text candidate ranks and scores, RRF results where applicable, final
+prompt source IDs, the exact system prompt sent to the answer model, and a
+`requestId` that correlates the trace with the LLM lifecycle logs. The
+flag also logs keyword-search results/errors, label-to-source mappings, the
+complete generated answer and model identity, extracted/invalid citation labels,
+resolved/expected citations, and the unchanged citation score with its reason.
+Trace output includes user queries, document text, and generated answers; use it
+only in a controlled environment and avoid sharing it publicly.
+
+```bash
+npm run rag:eval -- --limit=1 --delay-ms=10000 --trace
+```
+
+Initial live pilot (first three answerable questions; 2026-12-01):
+
+| Variant | Retrieval hit@5 | Answer claim rubric | Citation page accuracy | Median latency |
+| --- | ---: | ---: | ---: | ---: |
+| Vector-only baseline, 500 tokens | 100% | 67% | 0% | 1,774 ms |
+| Hybrid RRF, 500 tokens | 100% | 67% | 100% | 2,108 ms |
+| + Reranker | 100% | 67% | 0% | 3,557 ms |
+| + Query rewrite | 100% | 100% | 33% | 2,381 ms |
+| Hybrid RRF, 300-token chunks | 100% | 33% | 33% | 1,787 ms |
+| Hybrid RRF, 800-token chunks | 100% | 100% | 33% | 1,913 ms |
+
+This pilot is too small to select a winner: every variant retrieved the expected
+page, while answer and citation results varied. It does not justify enabling
+reranking or query rewriting by default or changing the production chunk size.
+The pilot did not include the dataset's abstention case.
+The evaluation uses temporary tables without the production HNSW index, so its
+latency is not a production database benchmark.
+
+Reranking and query rewriting are implemented but disabled by default while
+results are reviewed. Set `RAG_RERANKING=true` or `RAG_QUERY_REWRITE=true` in the
+server environment to enable either independently. Query rewriting changes only
+the retrieval query; the original question still goes to answer generation.
+Reranking sees the top 20 fused candidates, receives bounded excerpts, and can
+only reorder existing chunks, so citation metadata is preserved. Chunk-size
+variants are evaluated in the runner; production ingestion remains at 500 tokens
+until an eval justifies changing it and the database chunk constraint is updated.
+
+The configured evaluation database does not provide the `pg_search` extension.
+Keyword retrieval therefore remains PostgreSQL full-text `ts_rank_cd` plus
+vector search and RRF; this is not literal BM25. Do not enable a BM25-specific
+migration or claim BM25 results unless the target database supports that
+extension.
 
 ## Chat behavior
 
 - The client uses AI SDK's UI message stream to receive Groq responses and transient request metrics.
-- JavaScript-related questions are automatically routed to document retrieval; unrelated questions keep the existing general chat behavior and tools. The server detects JavaScript topics, requires sign-in for those questions, embeds the latest question with Gemini, retrieves the five closest chunks from only that account's documents, and sends just that question plus the retrieved-context prompt to Groq.
-- JavaScript document answers are buffered until generation finishes so unknown citation labels can be removed before display. The response includes source metadata only for valid cited chunk IDs, and those citations are stored with the assistant message. If retrieval returns no chunks or the answer has no valid citations, the UI shows the fixed "I don't know based on the documents I can access." response. JavaScript questions are treated independently; previous chat turns are not sent as evidence.
+- Document-grounded mode is the default for new questions and requires sign-in. It retrieves each decomposed sub-query from only that account's documents and routes on the named `0.55` cosine-similarity threshold, not on the answer model's opinion. A question classified as general knowledge bypasses document retrieval; ambiguous questions prefer retrieval. When no sub-query passes, the answer-generation model is not called and the UI explains that the uploaded document lacks enough information. The checkbox enables a general-knowledge fallback for ambiguous questions with no relevant chunks; explicit document questions never fall back.
+- Document answers use only relevant merged excerpts, preserve partial coverage gaps, and are buffered until generation finishes. Citation labels map to the source file/page/section and are shown only for cited chunks. Answers with missing or invalid factual citations are retried once with stricter instructions and are never silently presented as verified. Every response identifies whether it uses document sources or general knowledge.
+- Questions are logged with original and cleaned text, intent, route, decomposition decision, sub-queries, per-query top scores and coverage, final citation count, model-call status, and latency. A single focused topic skips decomposition; compound or comparison questions make one decomposition call, capped at four sub-queries. Malformed, unrelated, or excessive decomposition results fall back to the cleaned original question. Previous chat turns are not used as document evidence.
 - The chat client sends only the latest user message and chat ID. The API loads the
   server-owned transcript scoped to that chat's authenticated owner (or existing
   anonymous session), validates and appends the new message under a database row
@@ -186,14 +300,15 @@ database schema.
 - The assistant gives a brief user-facing plan before tool work and adapts its next action to each result without exposing private chain-of-thought. Exact repeated tool calls are not re-executed; the prior result and a request to try another approach are returned to the model.
 - Tool calls have an 8-second timeout, at most two retries for explicitly retryable failures, exponential backoff with jitter, and a 2,048-token output cap. Retry, timeout, failure, and compaction decisions are logged as structured events. Refund execution is never automatically retried and remains behind the explicit approval gate.
 - The model naturally ends when the task is complete; execution also has an eight-step limit, a cumulative 200,000-token cap (including approval pauses), and a 25-second wall-clock limit. Limit stops preserve partial output and append a clear explanation.
-- Groq transient failures (429, 5xx, timeouts, and selected network errors) are retried twice with backoff and jitter. If `OPENAI_API_KEY` is configured, persistent transient errors fall back to the configured OpenAI model using the same normalized messages and tool schemas. Without that key, the request returns a sanitized error rather than provider internals.
+- Groq transient failures (429, 5xx, timeouts, and selected network errors) are retried twice with backoff and jitter when the delay fits the remaining request budget. An over-budget 429 fails fast with the service-busy message even when a fallback model is configured; the retry-after value and decision are logged. Other over-budget transient failures may use the configured OpenAI fallback.
+- General-mode completions use the model's final text when available. Empty responses never leave a source label without answer text: live-information questions receive a clear inability-to-provide-live-data reply, while other empty responses receive a service error. Provider failures preserve their service error.
 - Invalid tool names and arguments are converted into a bounded correction result. The model gets at most two correction attempts; the second correction tells it to stop and explain the issue.
 - Chat history, pending approvals, step counts, and cumulative run-token totals persist in the PostgreSQL `chat_agent_sessions` table. `DATABASE_URL` is required in production; development defaults to the local `rag_db` database. A separate lifecycle hook logs completed or cancelled assistant responses but does not write a second message table.
 
 ## Token auditing
 
 - Before sending a request, the API route estimates input usage from the system prompt, text/reasoning/tool history, serialized tool schemas, and a 1,024-token safety reserve using the `gpt-oss-120b` tokenizer. Provider-reported usage remains authoritative.
-- When history exceeds the budget, the route drops the oldest complete user turns until the most recent context fits. The full transcript remains stored; only the recent suffix is sent to the model. If the latest turn alone exceeds `MAX_INPUT_TOKENS`, it is rejected with HTTP 413. The configured value is capped to leave room within the model context window for the response.
+- The effective request budget is the lowest of `MAX_INPUT_TOKENS`, `GROQ_MAX_INPUT_TOKENS` (default 7,000 to leave room under an 8,000-token Groq TPM tier), and the model context-window limit. When history exceeds the budget, the route drops the oldest complete user turns until the most recent context fits. The full transcript remains stored; only the recent suffix is sent to the model. If the latest turn alone exceeds the effective budget, it is rejected with HTTP 413.
 - Responses are limited to 4096 output tokens.
 - Tool results are capped before entering the model context. Older tool results are compacted while the most recent four messages are retained.
 - Older turns are not summarized yet, and long-term user memory is not implemented. Those remain separate future features rather than being mixed into chat-session history.

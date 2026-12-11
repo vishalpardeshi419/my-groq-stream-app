@@ -14,8 +14,13 @@ import { countTokens } from "gpt-tokenizer/model/gpt-oss-120b";
 import { z } from "zod";
 import { auth } from "@/lib/auth";
 import {
+  getProviderErrorDetails,
+  getProviderRetryAfterMs,
+  isProviderRateLimitError,
   LLM_MAX_OUTPUT_TOKENS,
   logStructuredEvent,
+  ProviderRateLimitError,
+  PROVIDER_RATE_LIMIT_MESSAGE,
   streamLlm,
 } from "@/lib/llm";
 import {
@@ -41,20 +46,43 @@ import {
   MAX_TOOL_STEPS,
 } from "@/lib/chat-tool-config";
 import {
+  DEFAULT_GROQ_INPUT_TOKEN_BUDGET,
   selectRecentContextWithinBudget,
   TOKEN_PREFLIGHT_SAFETY_MARGIN,
   type TokenPreflightEstimate,
 } from "@/lib/token-preflight";
-import { SYSTEM_PROMPTS } from "@/lib/prompts";
 import {
+  GENERAL_MODE_INSTRUCTIONS,
+  SYSTEM_PROMPTS,
+} from "@/lib/prompts";
+import {
+  formatReadOnlyToolResultFallback,
+  getGeneralAnswerFallback,
+  getToolResultFallbackForCompletion,
+  type ToolResultForFallback,
+} from "@/lib/chat-response";
+import {
+  buildUnverifiedDocumentAnswer,
   buildDocumentAnswerPrompt,
+  DOCUMENT_ANSWER_FAILURE_MESSAGE,
+  DOCUMENT_ANSWER_TIMEOUT_MESSAGE,
   getCitedDocumentAnswer,
+  hasUncitedFactualStatements,
+  mapAnswerCitations,
   NO_DOCUMENT_ANSWER,
   type AnswerCitation,
 } from "@/lib/rag/answer";
-import { embedQuery } from "@/lib/rag/embeddings";
-import { isJavaScriptQuestion } from "@/lib/rag/question-routing";
-import { searchDocumentChunks } from "@/lib/rag/store";
+import { retrieveGroundedQuestionWithTrace } from "@/lib/rag/grounded-retrieval";
+import {
+  determineAnswerPath,
+  DOCUMENT_RELEVANCE_THRESHOLD,
+  shouldUseGeneralFallback,
+} from "@/lib/rag/grounding";
+import type { RetrievalTrace } from "@/lib/rag/retrieval-trace";
+import {
+  classifyQuestionIntent,
+  cleanQuestionForRetrieval,
+} from "@/lib/rag/experimental";
 
 export const maxDuration = 30; // Max execution time for serverless deployment
 
@@ -71,6 +99,7 @@ const chatRequestSchema = z
     chatId: z.string().uuid(),
     message: z.unknown().optional(),
     approvalResponses: z.array(approvalResponseSchema).min(1).max(10).optional(),
+    generalMode: z.boolean().optional(),
   })
   .strict()
   .superRefine((request, context) => {
@@ -82,7 +111,23 @@ const chatRequestSchema = z
     }
   });
 const CHAT_SYSTEM_PROMPT = `${SYSTEM_PROMPTS.defaultAssistant}\n\n${CHAT_TOOL_INSTRUCTIONS}`;
+const GENERAL_MODE_SYSTEM_PROMPT = `${CHAT_SYSTEM_PROMPT}\n\n${GENERAL_MODE_INSTRUCTIONS}`;
+const DOCUMENT_CITATION_RETRY_TIMEOUT_MS = 4_000;
+const DOCUMENT_CITATION_RETRY_MAX_OUTPUT_TOKENS = 768;
 const DEFAULT_INPUT_TOKEN_BUDGET = 120_000;
+const configuredGroqInputTokenBudget = Number(
+  process.env.GROQ_MAX_INPUT_TOKENS ?? DEFAULT_GROQ_INPUT_TOKEN_BUDGET,
+);
+const GROQ_INPUT_TOKEN_BUDGET =
+  Number.isInteger(configuredGroqInputTokenBudget) &&
+  configuredGroqInputTokenBudget > 0
+    ? Math.min(
+        configuredGroqInputTokenBudget,
+        MAX_CONTEXT_TOKENS -
+          LLM_MAX_OUTPUT_TOKENS -
+          TOKEN_PREFLIGHT_SAFETY_MARGIN,
+      )
+    : DEFAULT_GROQ_INPUT_TOKEN_BUDGET;
 const configuredInputTokenBudget = Number(
   process.env.MAX_INPUT_TOKENS ?? DEFAULT_INPUT_TOKEN_BUDGET,
 );
@@ -90,11 +135,12 @@ const MAX_INPUT_TOKENS =
   Number.isInteger(configuredInputTokenBudget) && configuredInputTokenBudget > 0
     ? Math.min(
         configuredInputTokenBudget,
+        GROQ_INPUT_TOKEN_BUDGET,
         MAX_CONTEXT_TOKENS -
           LLM_MAX_OUTPUT_TOKENS -
           TOKEN_PREFLIGHT_SAFETY_MARGIN,
       )
-    : DEFAULT_INPUT_TOKEN_BUDGET;
+    : Math.min(DEFAULT_INPUT_TOKEN_BUDGET, GROQ_INPUT_TOKEN_BUDGET);
 
 class InputTokenBudgetExceededError extends Error {
   constructor(readonly estimate: TokenPreflightEstimate) {
@@ -288,12 +334,38 @@ export async function POST(req: Request) {
           .join("\n")
           .trim()
       : "";
-  const documentMode =
+  const generalMode = parsedBody.data.generalMode === true;
+  const questionIntent =
+    transitionRequest.type === "message"
+      ? classifyQuestionIntent(latestQuestion)
+      : { intent: "ambiguous" as const, reason: "ambiguous" as const };
+  const cleanedLatestQuestion = cleanQuestionForRetrieval(latestQuestion);
+  // Intent is the primary routing signal. Ambiguous questions prefer document
+  // retrieval; retrieval failure must not silently convert them to general mode.
+  let documentMode =
     transitionRequest.type === "message" &&
-    isJavaScriptQuestion(latestQuestion);
+    questionIntent.intent !== "general";
   const requestId = randomUUID();
   const startedAt = Date.now();
   const requestedAt = new Date(startedAt).toISOString();
+  if (transitionRequest.type === "message") {
+    logStructuredEvent("chat.question.intent", {
+      requestId,
+      chatId,
+      originalQuestion: latestQuestion,
+      cleanedQuestion: cleanedLatestQuestion,
+      intent: questionIntent.intent,
+      reason: questionIntent.reason,
+      generalFallbackEnabled: generalMode,
+      selectedMode: questionIntent.intent,
+      routingRule:
+        questionIntent.intent === "document"
+          ? "document-intent-use-rag"
+          : questionIntent.intent === "general"
+            ? "general-intent-skip-rag"
+            : "ambiguous-intent-prefer-document-retrieval",
+    });
+  }
 
   let session;
   try {
@@ -315,52 +387,115 @@ export async function POST(req: Request) {
     );
   }
 
-  let documentQuestion: string | null = null;
   let documentSystemPrompt: string | null = null;
   let documentSources: AnswerCitation[] = [];
+  let documentRetrievalTrace: RetrievalTrace | undefined;
+  let documentChunks: Awaited<
+    ReturnType<typeof retrieveGroundedQuestionWithTrace>
+  >["chunks"] = [];
+  let documentCoverage: {
+    coveredSubQueries: string[];
+    uncoveredSubQueries: string[];
+  } = { coveredSubQueries: [], uncoveredSubQueries: [] };
+  let documentQueryDiagnostics:
+    | Awaited<ReturnType<typeof retrieveGroundedQuestionWithTrace>>["subQueryDiagnostics"]
+    | undefined;
+  let documentAbstain = false;
   if (documentMode) {
     if (!userId) {
-      return Response.json(
-        { error: "Sign in to ask questions about your JavaScript documents." },
-        { status: 401 },
-      );
-    }
+      if (generalMode) {
+        documentMode = false;
+      } else {
+        return Response.json(
+          { error: "Sign in to ask questions about your documents." },
+          { status: 401 },
+        );
+      }
+    } else {
+      const parsedQuestion = z
+        .string()
+        .trim()
+        .min(1)
+        .max(1_000)
+        .safeParse(latestQuestion);
+      if (!parsedQuestion.success) {
+        return Response.json(
+          { error: "Ask a document question of up to 1,000 characters." },
+          { status: 400 },
+        );
+      }
+      if (!cleanQuestionForRetrieval(parsedQuestion.data)) {
+        return Response.json(
+          { error: "Provide a non-empty document question." },
+          { status: 400 },
+        );
+      }
 
-    const parsedQuestion = z
-      .string()
-      .trim()
-      .min(1)
-      .max(1_000)
-      .safeParse(latestQuestion);
-    if (!parsedQuestion.success) {
-      return Response.json(
-        { error: "Ask a document question of up to 1,000 characters." },
-        { status: 400 },
-      );
-    }
-
-    documentQuestion = parsedQuestion.data;
-    const authenticatedUserId = userId;
-    try {
-      const embedding = await embedQuery(parsedQuestion.data);
-      const chunks = await searchDocumentChunks({
-        userId: authenticatedUserId,
-        embedding,
-        topK: 5,
-      });
-      const answerPrompt = buildDocumentAnswerPrompt(chunks);
-      documentSystemPrompt = answerPrompt.system;
-      documentSources = answerPrompt.sources;
-    } catch (error) {
-      logStructuredEvent("chat.rag.retrieval.failed", {
-        chatId,
-        userId,
-        errorType: error instanceof Error ? error.name : typeof error,
-      });
-      return Response.json(
-        { error: "Unable to retrieve your documents. Check server logs and retry." },
-        { status: 503 },
-      );
+      try {
+        const retrieval = await retrieveGroundedQuestionWithTrace({
+          userId,
+          query: parsedQuestion.data,
+          topK: 5,
+          requestId,
+          chatId,
+          intent: questionIntent.intent,
+          signal: req.signal,
+        });
+        documentChunks = retrieval.chunks;
+        documentCoverage = {
+          coveredSubQueries: retrieval.coveredSubQueries,
+          uncoveredSubQueries: retrieval.uncoveredSubQueries,
+        };
+        documentQueryDiagnostics = retrieval.subQueryDiagnostics;
+        documentRetrievalTrace = retrieval.trace;
+        const answerPath = determineAnswerPath(
+          retrieval.coveredSubQueries.length,
+          questionIntent.intent,
+          generalMode,
+        );
+        logStructuredEvent("chat.question.routing", {
+          requestId,
+          chatId,
+          originalQuestion: latestQuestion,
+          cleanedQuestion: retrieval.cleanedQuestion,
+          intent: questionIntent.intent,
+          selectedMode: answerPath,
+          decompositionAttempted: retrieval.decompositionAttempted,
+          subQueryCount: retrieval.subQueries.length,
+          coveredSubQueryCount: retrieval.coveredSubQueries.length,
+          uncoveredSubQueryCount: retrieval.uncoveredSubQueries.length,
+          reason:
+            answerPath === "document"
+              ? "retrieval-passed-threshold"
+              : answerPath === "general"
+                ? "general-intent-or-explicit-general-fallback"
+                : "no-sub-query-passed-threshold-not-in-document",
+          coverageThreshold: DOCUMENT_RELEVANCE_THRESHOLD,
+        });
+        documentAbstain = answerPath === "not-in-document";
+        if (answerPath === "general") {
+          documentMode = false;
+        } else if (answerPath === "document") {
+          const answerPrompt = retrieval.answerPrompt;
+          documentSystemPrompt = answerPrompt.system;
+          documentSources = answerPrompt.sources;
+        }
+      } catch (error) {
+        logStructuredEvent("chat.rag.retrieval.failed", {
+          requestId,
+          chatId,
+          originalQuestion: latestQuestion,
+          cleanedQuestion: cleanedLatestQuestion,
+          selectedMode: "error",
+          status: "failed",
+          latencyMs: Date.now() - startedAt,
+          errorType: error instanceof Error ? error.name : typeof error,
+        });
+        return Response.json(
+          { error: "Unable to retrieve your documents. Check server logs and retry." },
+          { status: 503 },
+        );
+      }
     }
   }
 
@@ -370,10 +505,17 @@ export async function POST(req: Request) {
       chatId,
       retrievedChunkCount: documentSources.length,
       retrievedChunkIds: documentSources.map((source) => source.chunkId),
+      relevanceThresholdPassed: !documentAbstain,
     });
   }
 
-  const documentQuestionText = documentQuestion ?? "";
+  const documentQuestionText = latestQuestion;
+  const modelSystemPrompt =
+    documentSystemPrompt ??
+    (generalMode || questionIntent.intent === "general"
+      ? GENERAL_MODE_SYSTEM_PROMPT
+      : CHAT_SYSTEM_PROMPT);
+  const modelToolSchemas = documentMode ? [] : CHAT_TOOL_SCHEMAS;
 
   let runState;
   try {
@@ -388,8 +530,8 @@ export async function POST(req: Request) {
           : await convertToModelMessages(transition.messages);
         const selection = selectRecentContextWithinBudget({
           messages: modelMessages,
-          systemPrompt: documentSystemPrompt ?? CHAT_SYSTEM_PROMPT,
-          toolSchemas: documentMode ? [] : CHAT_TOOL_SCHEMAS,
+          systemPrompt: modelSystemPrompt,
+          toolSchemas: modelToolSchemas,
           maxInputTokens: MAX_INPUT_TOKENS,
         });
 
@@ -489,18 +631,39 @@ export async function POST(req: Request) {
       chatId,
       droppedMessageCount: runState.validationResult.droppedMessageCount,
       selectedMessageCount: trustedModelMessages.length,
+      estimatedInputTokens,
+      maxInputTokens: MAX_INPUT_TOKENS,
     });
   }
   const tools = documentMode ? undefined : createChatTools(chatId, requestId);
   let completedSteps = runState.stepCount;
 
   const stream = createUIMessageStream({
-    onError: () =>
-      "The assistant encountered an unexpected error. Any verified partial results remain above; please try again.",
+    onError: (error) => {
+      const serviceError = isProviderRateLimitError(error)
+        ? PROVIDER_RATE_LIMIT_MESSAGE
+        : "The assistant encountered an unexpected error. Any verified partial results remain above; please try again.";
+      return documentMode
+        ? serviceError
+        : getGeneralAnswerFallback(latestQuestion, serviceError);
+    },
     execute: async ({ writer }) => {
       let partialResponse = "";
+      let generalModelText = "";
       let documentAnswer = "";
       let documentCitations: AnswerCitation[] = [];
+      let documentAnswerUnverified = false;
+      let documentAnswerFailed = false;
+      let documentModelError: unknown;
+      let documentModelFailed = false;
+      let documentAnswerModelCalled = false;
+      let generalModelFailed = false;
+      let generalModelFailureMessage: string | undefined;
+      let generalFailureResponseWritten = false;
+      let generalModelFinalAnswer = false;
+      let generalModelCalled = false;
+      let documentInputTokens = 0;
+      let documentOutputTokens = 0;
       let metricsLogged = false;
       let tokenBudgetExceeded = false;
       let stepLimitExceeded = false;
@@ -531,6 +694,47 @@ export async function POST(req: Request) {
       let completedRunTokens = runState.runTokenCount;
       let runNotice = "";
       let runNoticeMessageId: string | undefined;
+      let latestAgentStepNumber = 1;
+      let latestStepEstimatedInputTokens = estimatedInputTokens;
+      let toolResultFallbackLogged = false;
+      const successfulToolResults = new Map<string, ToolResultForFallback>();
+      const writeGeneralFailureResponse = (message: string) => {
+        if (generalFailureResponseWritten) return;
+        generalFailureResponseWritten = true;
+        const errorId = randomUUID();
+        writer.write({ type: "text-start", id: errorId });
+        writer.write({
+          type: "text-delta",
+          id: errorId,
+          delta: message,
+        });
+        writer.write({ type: "text-end", id: errorId });
+        partialResponse += message;
+      };
+      const logToolResultFallbackUsed = (
+        fallback: string,
+        reason: string,
+        finishReason?: string,
+      ) => {
+        if (toolResultFallbackLogged) return;
+        toolResultFallbackLogged = true;
+        logStructuredEvent("agent.tool_result.fallback_used", {
+          requestId,
+          chatId,
+          tools: [
+            ...new Set(
+              [...successfulToolResults.values()]
+                .filter((result) =>
+                  fallback.includes(`**${result.toolName}**`),
+                )
+                .map((result) => result.toolName),
+            ),
+          ],
+          reason,
+          finishReason,
+          agentStepNumber: latestAgentStepNumber,
+        });
+      };
       const appendRunNotice = (notice: string) => {
         const id = randomUUID();
         runNotice = notice;
@@ -572,13 +776,55 @@ export async function POST(req: Request) {
         });
       };
 
-      const result = streamLlm({
+      const result = documentAbstain ? null : streamLlm({
         requestId,
         chatId,
+        providerRetryBudgetMs: remainingWallClockMs,
         estimatedInputTokens,
-        system: documentSystemPrompt ?? CHAT_SYSTEM_PROMPT,
+        system: modelSystemPrompt,
         messages: trustedModelMessages,
         tools,
+        prepareStep: async ({ messages, stepNumber }) => {
+          latestAgentStepNumber = stepNumber + 1;
+          const selection = selectRecentContextWithinBudget({
+            messages,
+            systemPrompt: modelSystemPrompt,
+            toolSchemas: modelToolSchemas,
+            maxInputTokens: MAX_INPUT_TOKENS,
+          });
+          logStructuredEvent("agent.context.preflight", {
+            requestId,
+            chatId,
+            step: latestAgentStepNumber,
+            messagesBefore: messages.length,
+            messagesAfter: selection.messages?.length ?? 0,
+            droppedMessages: selection.droppedMessageCount,
+            compactedToolResults: selection.compactedToolResultCount,
+            estimatedInputTokens:
+              selection.estimate?.estimatedInputTokens ?? null,
+            messageTokens: selection.estimate?.messageTokens ?? null,
+            toolSchemaTokens: selection.estimate?.toolSchemaTokens ?? null,
+            maxInputTokens: MAX_INPUT_TOKENS,
+            toolAlreadySucceeded: successfulToolResults.size > 0,
+            decision: selection.messages ? "continue" : "fail",
+          });
+          if (selection.estimate) {
+            latestStepEstimatedInputTokens =
+              selection.estimate.estimatedInputTokens;
+          }
+          if (!selection.estimate) {
+            throw new UnsupportedContextContentError();
+          }
+          if (!selection.messages) {
+            throw new InputTokenBudgetExceededError(selection.estimate);
+          }
+          return { messages: selection.messages };
+        },
+        getStepDiagnostics: () => ({
+          agentStepNumber: latestAgentStepNumber,
+          toolAlreadySucceeded: successfulToolResults.size > 0,
+          estimatedInputTokens: latestStepEstimatedInputTokens,
+        }),
         toolCallConcurrency: 5,
         stopWhen: [
           ({ steps }) => {
@@ -674,6 +920,13 @@ export async function POST(req: Request) {
         onChunk({ chunk }) {
           if (chunk.type === "text-delta") {
             partialResponse += chunk.text;
+            if (!documentMode) generalModelText += chunk.text;
+          } else if (chunk.type === "tool-result") {
+            successfulToolResults.set(chunk.toolCallId, {
+              toolCallId: chunk.toolCallId,
+              toolName: chunk.toolName,
+              output: chunk.output,
+            });
           }
         },
 
@@ -683,7 +936,7 @@ export async function POST(req: Request) {
             (step.usage.inputTokens ?? 0) + (step.usage.outputTokens ?? 0);
         },
 
-        async onFinish({ text, usage, steps }) {
+        async onFinish({ text, usage, steps, finishReason }) {
           clearWallClockTimer();
           completedRunTokens = getRunTokenTotal({
             steps,
@@ -698,22 +951,93 @@ export async function POST(req: Request) {
                   ? "\n\nI could not produce a valid tool call after two corrections. Please rephrase the request."
                   : "";
           if (documentMode) {
-            const mapped = getCitedDocumentAnswer(text, documentSources);
+            const mapped = mapAnswerCitations(text, documentSources);
             documentAnswer = mapped.answer;
             documentCitations = mapped.citations;
+            documentInputTokens = usage.inputTokens ?? 0;
+            documentOutputTokens = usage.outputTokens ?? 0;
           }
           if (runNotice) appendRunNotice(runNotice);
-          sendFinalMetrics(
-            runStopReason ? "failed" : "completed",
-            usage.inputTokens,
-            usage.outputTokens,
-          );
-          await saveMessageToDatabase({
-            chatId,
-            role: "assistant",
-            content: `${documentMode ? documentAnswer : text}${runNotice}`,
-            status: runStopReason ? "failed" : "completed",
-          });
+          if (!documentMode) {
+            const modelResponseText = text.trim() || generalModelText.trim();
+            const toolResultFallback = getToolResultFallbackForCompletion({
+              results: [...successfulToolResults.values()],
+              modelText: modelResponseText,
+              finishReason,
+            });
+            const modelProducedFinalAnswer = Boolean(modelResponseText) &&
+              toolResultFallback === null;
+            generalModelFinalAnswer = modelProducedFinalAnswer;
+            if (!partialResponse.trim() && modelProducedFinalAnswer) {
+              partialResponse = modelResponseText;
+            }
+            if (generalModelFailed || !modelProducedFinalAnswer) {
+              const serviceError =
+                generalModelFailureMessage ??
+                toolResultFallback ??
+                getGeneralAnswerFallback(
+                  latestQuestion,
+                  generalModelFailed
+                    ? "The assistant encountered an unexpected error. Please try again."
+                    : undefined,
+                );
+              if (toolResultFallback && !generalModelFailureMessage) {
+                logToolResultFallbackUsed(
+                  toolResultFallback,
+                  "no-final-answer",
+                  finishReason,
+                );
+              }
+              writeGeneralFailureResponse(serviceError);
+              sendFinalMetrics("failed");
+              await saveMessageToDatabase({
+                chatId,
+                role: "assistant",
+                content: `${partialResponse}${runNotice}`,
+                status: "failed",
+              });
+              if (transitionRequest.type === "message") {
+                logStructuredEvent("chat.question.completed", {
+                  requestId,
+                  chatId,
+                  originalQuestion: latestQuestion,
+                  cleanedQuestion: cleanedLatestQuestion,
+                  intent: questionIntent.intent,
+                  selectedMode: "general",
+                  answerModelCalled: generalModelCalled,
+                  citationCount: 0,
+                  status: "failed",
+                  latencyMs: Date.now() - startedAt,
+                });
+              }
+            } else {
+              sendFinalMetrics(
+                runStopReason ? "failed" : "completed",
+                usage.inputTokens,
+                usage.outputTokens,
+              );
+              await saveMessageToDatabase({
+                chatId,
+                role: "assistant",
+                content: `${text}${runNotice}`,
+                status: runStopReason ? "failed" : "completed",
+              });
+              if (transitionRequest.type === "message") {
+                logStructuredEvent("chat.question.completed", {
+                  requestId,
+                  chatId,
+                  originalQuestion: latestQuestion,
+                  cleanedQuestion: cleanedLatestQuestion,
+                  intent: questionIntent.intent,
+                  selectedMode: "general",
+                  answerModelCalled: generalModelCalled,
+                  citationCount: 0,
+                  status: runStopReason ? "failed" : "completed",
+                  latencyMs: Date.now() - startedAt,
+                });
+              }
+            }
+          }
         },
 
         async onAbort({ steps }) {
@@ -742,6 +1066,20 @@ export async function POST(req: Request) {
             steps.length ? completedUsage.inputTokens : null,
             steps.length ? completedUsage.outputTokens : null,
           );
+          if (transitionRequest.type === "message") {
+            logStructuredEvent("chat.question.completed", {
+              requestId,
+              chatId,
+              originalQuestion: latestQuestion,
+              cleanedQuestion: cleanedLatestQuestion,
+              intent: questionIntent.intent,
+              selectedMode: documentMode ? "document" : "general",
+              answerModelCalled: documentAnswerModelCalled,
+              citationCount: documentCitations.length,
+              status: wallClockExceeded ? "failed" : "aborted",
+              latencyMs: Date.now() - startedAt,
+            });
+          }
 
           if (wallClockExceeded) {
             const timeoutNotice = `\n\nThis run reached its ${Math.ceil(
@@ -772,54 +1110,497 @@ export async function POST(req: Request) {
 
         onError({ error }) {
           clearWallClockTimer();
+          if (documentMode) {
+            documentModelError = error;
+            documentModelFailed = true;
+          } else {
+            if (!generalModelFinalAnswer) generalModelFailed = true;
+            const toolResultFallback = generalModelFinalAnswer
+              ? null
+              : formatReadOnlyToolResultFallback([
+                  ...successfulToolResults.values(),
+                ]);
+            const serviceError =
+              generalModelFinalAnswer
+                ? undefined
+                : toolResultFallback ??
+                  getGeneralAnswerFallback(
+                    latestQuestion,
+                    error instanceof InputTokenBudgetExceededError
+                      ? "The conversation and tool results exceed the model input budget. Please ask a narrower follow-up."
+                      : isProviderRateLimitError(error)
+                        ? PROVIDER_RATE_LIMIT_MESSAGE
+                        : "The assistant encountered an unexpected error. Please try again.",
+                  );
+            if (serviceError) {
+              generalModelFailureMessage = serviceError;
+              writeGeneralFailureResponse(serviceError);
+            }
+            if (toolResultFallback) {
+              logToolResultFallbackUsed(
+                toolResultFallback,
+                "continuation-error",
+              );
+            }
+          }
           sendFinalMetrics("failed");
           logStructuredEvent("chat.generation.error", {
             requestId,
             chatId,
             errorType: error instanceof Error ? error.name : typeof error,
-            errorMessage:
-              error instanceof Error ? error.message : undefined,
+            ...getProviderErrorDetails(error),
+            retryAfterMs:
+              error instanceof ProviderRateLimitError
+                ? error.retryAfterMs
+                : getProviderRetryAfterMs(error),
+            remainingRequestBudgetMs:
+              error instanceof ProviderRateLimitError
+                ? error.remainingBudgetMs
+                : undefined,
+            agentStepNumber: latestAgentStepNumber,
+            toolAlreadySucceeded: successfulToolResults.size > 0,
+            estimatedInputTokens: latestStepEstimatedInputTokens,
+            mode: documentMode ? "document" : "general",
           });
         },
       });
+      documentAnswerModelCalled = result !== null;
+      generalModelCalled = result !== null && !documentMode;
 
       if (documentMode) {
         const assistantMessageId = randomUUID();
         let bufferedText = "";
         writer.write({ type: "text-start", id: assistantMessageId });
         try {
-          for await (const textDelta of result.textStream) {
-            bufferedText += textDelta;
+          if (documentAbstain) {
+            documentAnswer = NO_DOCUMENT_ANSWER;
+            documentRetrievalTrace = documentRetrievalTrace
+              ? { ...documentRetrievalTrace, answerModelCalled: false }
+              : undefined;
+          } else if (result) {
+            documentAnswerModelCalled = true;
+            documentRetrievalTrace = documentRetrievalTrace
+              ? { ...documentRetrievalTrace, answerModelCalled: true }
+              : undefined;
+            let answerError = documentModelError;
+            let answerStreamFailed = documentModelFailed;
+            try {
+              for await (const textDelta of result.textStream) {
+                bufferedText += textDelta;
+              }
+            } catch (error) {
+              if (req.signal.aborted) throw error;
+              answerStreamFailed = true;
+              answerError = error;
+            }
+            if (req.signal.aborted) {
+              throw answerError ?? req.signal.reason ?? new Error("Chat request aborted.");
+            }
+
+            const answerTimedOut =
+              wallClockExceeded ||
+              (answerError instanceof Error &&
+                ["AbortError", "TimeoutError"].includes(answerError.name));
+            const answerRateLimited =
+              isProviderRateLimitError(answerError);
+            if (answerStreamFailed || wallClockExceeded) {
+              documentAnswerFailed = true;
+              documentAnswer = answerTimedOut
+                ? DOCUMENT_ANSWER_TIMEOUT_MESSAGE
+                : answerRateLimited
+                  ? PROVIDER_RATE_LIMIT_MESSAGE
+                  : DOCUMENT_ANSWER_FAILURE_MESSAGE;
+              logStructuredEvent("chat.rag.answer.failed", {
+                requestId,
+                chatId,
+                reason: answerTimedOut
+                  ? "timeout"
+                  : answerRateLimited
+                    ? "rate-limit"
+                    : "provider-failure",
+                errorType:
+                  answerError instanceof Error
+                    ? answerError.name
+                    : answerError === undefined
+                      ? undefined
+                      : typeof answerError,
+              });
+            } else {
+              let mapped = mapAnswerCitations(bufferedText, documentSources);
+              let bestUnverifiedAnswer = mapped.answer || bufferedText.trim();
+              let retryTimedOut = false;
+              let retryRateLimited = false;
+              let retryFailure: "timeout" | "rate-limit" | "unverified" =
+                "unverified";
+
+              if (
+                mapped.citations.length === 0 ||
+                !mapped.answer.trim() ||
+                mapped.answer.trim() === NO_DOCUMENT_ANSWER ||
+                hasUncitedFactualStatements(mapped.answer)
+              ) {
+                logStructuredEvent("chat.rag.answer.citation_retry", {
+                  requestId,
+                  chatId,
+                  reason: "document-answer-had-no-valid-citations",
+                  timeoutMs: DOCUMENT_CITATION_RETRY_TIMEOUT_MS,
+                  maxOutputTokens: DOCUMENT_CITATION_RETRY_MAX_OUTPUT_TOKENS,
+                });
+                const strictPrompt = buildDocumentAnswerPrompt(documentChunks, {
+                  ...documentCoverage,
+                  strictCitationRetry: true,
+                });
+                const retryRequestId = randomUUID();
+                const retryController = new AbortController();
+                const retryTimer = setTimeout(
+                  () =>
+                    retryController.abort(
+                      new Error("Citation retry exceeded its time budget."),
+                    ),
+                  DOCUMENT_CITATION_RETRY_TIMEOUT_MS,
+                );
+                let retryText = "";
+                let retryInputTokens = 0;
+                let retryOutputTokens = 0;
+                let retryError: unknown;
+                let retryStreamFailed = false;
+                try {
+                  const retryResult = streamLlm({
+                    requestId: retryRequestId,
+                    chatId,
+                    providerRetryBudgetMs:
+                      DOCUMENT_CITATION_RETRY_TIMEOUT_MS,
+                    estimatedInputTokens: countTokens(
+                      `${strictPrompt.system}\n${documentQuestionText}`,
+                    ),
+                    maxOutputTokens: DOCUMENT_CITATION_RETRY_MAX_OUTPUT_TOKENS,
+                    system: strictPrompt.system,
+                    messages: [{ role: "user", content: documentQuestionText }],
+                    abortSignal: AbortSignal.any([
+                      runAbortSignal,
+                      retryController.signal,
+                    ]),
+                    onFinish({ usage, steps }) {
+                      retryInputTokens = usage.inputTokens ?? 0;
+                      retryOutputTokens = usage.outputTokens ?? 0;
+                      completedRunTokens = getRunTokenTotal({
+                        steps,
+                        previousTokens: completedRunTokens,
+                      });
+                    },
+                    onError({ error }) {
+                      retryError = error;
+                      retryStreamFailed = true;
+                    },
+                  });
+                  for await (const textDelta of retryResult.textStream) {
+                    retryText += textDelta;
+                  }
+                  if (req.signal.aborted) {
+                    throw req.signal.reason ?? new Error("Chat request aborted.");
+                  }
+                } catch (error) {
+                  if (req.signal.aborted) throw error;
+                  retryStreamFailed = true;
+                  retryError = error;
+                } finally {
+                  clearTimeout(retryTimer);
+                }
+                documentInputTokens += retryInputTokens;
+                documentOutputTokens += retryOutputTokens;
+                retryTimedOut =
+                  retryController.signal.aborted ||
+                  wallClockExceeded ||
+                  (retryError instanceof Error &&
+                    ["AbortError", "TimeoutError"].includes(retryError.name));
+                retryRateLimited = isProviderRateLimitError(retryError);
+                retryFailure = retryTimedOut
+                  ? "timeout"
+                  : retryRateLimited
+                    ? "rate-limit"
+                    : "unverified";
+                const retryFailed = retryStreamFailed || retryTimedOut;
+                const retryMapped = mapAnswerCitations(
+                  retryText,
+                  strictPrompt.sources,
+                );
+                if (
+                  !retryFailed &&
+                  retryMapped.citations.length > 0 &&
+                  retryMapped.answer.trim() &&
+                  retryMapped.answer.trim() !== NO_DOCUMENT_ANSWER &&
+                  !hasUncitedFactualStatements(retryMapped.answer)
+                ) {
+                  mapped = retryMapped;
+                } else {
+                  bestUnverifiedAnswer ||=
+                    retryMapped.answer || retryText.trim();
+                  logStructuredEvent("chat.rag.answer.citation_retry_failed", {
+                    requestId,
+                    retryRequestId,
+                    chatId,
+                    reason: retryTimedOut
+                      ? "timeout"
+                      : retryRateLimited
+                        ? "rate-limit"
+                        : retryError
+                        ? "provider-failure"
+                        : "no-valid-citations",
+                    errorType:
+                      retryError instanceof Error
+                        ? retryError.name
+                        : retryError === undefined
+                          ? undefined
+                          : typeof retryError,
+                    retryCharacters: retryText.length,
+                  });
+                }
+              }
+
+              if (mapped.answer.trim() === NO_DOCUMENT_ANSWER) {
+                mapped = { answer: "", citations: [] };
+              }
+              documentCitations = mapped.citations;
+              if (documentCitations.length > 0 && mapped.answer.trim()) {
+                documentAnswer = mapped.answer;
+              } else {
+                documentCitations = [];
+                const unverifiedAnswer = buildUnverifiedDocumentAnswer(
+                  bestUnverifiedAnswer,
+                  retryFailure,
+                );
+                if (unverifiedAnswer) {
+                  documentAnswer = unverifiedAnswer;
+                  documentAnswerUnverified = true;
+                } else {
+                  documentAnswerFailed = true;
+                  documentAnswer = retryTimedOut
+                    ? DOCUMENT_ANSWER_TIMEOUT_MESSAGE
+                    : retryRateLimited
+                      ? PROVIDER_RATE_LIMIT_MESSAGE
+                      : DOCUMENT_ANSWER_FAILURE_MESSAGE;
+                  logStructuredEvent("chat.rag.answer.failed", {
+                    requestId,
+                    chatId,
+                    reason: retryTimedOut
+                      ? "citation-retry-timeout-without-answer"
+                      : retryRateLimited
+                        ? "citation-retry-rate-limit-without-answer"
+                        : "no-verifiable-answer",
+                  });
+                }
+              }
+            }
+          } else {
+            documentAnswerFailed = true;
+            documentAnswer = DOCUMENT_ANSWER_FAILURE_MESSAGE;
+            logStructuredEvent("chat.rag.answer.failed", {
+              requestId,
+              chatId,
+              reason: "generation-not-started",
+            });
           }
 
-          const mapped = getCitedDocumentAnswer(
-            bufferedText,
-            documentSources,
-          );
-          const answer = documentAnswer || mapped.answer;
-          if (documentCitations.length === 0) {
-            documentCitations = mapped.citations;
+          let generalFallbackUsed = false;
+          if (
+            !documentAnswerFailed &&
+            !documentAnswerUnverified &&
+            shouldUseGeneralFallback(
+              questionIntent.intent,
+              generalMode,
+              documentCitations.length,
+            )
+          ) {
+            logStructuredEvent("chat.rag.general_fallback", {
+              requestId,
+              chatId,
+              reason: "document-answer-had-no-valid-citations-after-retry",
+              relevanceThresholdPassed: !documentAbstain,
+            });
+            let generalAnswer = "";
+            let fallbackInputTokens = 0;
+            let fallbackOutputTokens = 0;
+            let fallbackError: unknown;
+            let fallbackFailed = false;
+            try {
+              documentAnswerModelCalled = true;
+              const fallbackResult = streamLlm({
+                requestId: randomUUID(),
+                chatId,
+                providerRetryBudgetMs: Math.max(
+                  0,
+                  startedAt + MAX_RUN_WALL_CLOCK_MS - Date.now(),
+                ),
+                estimatedInputTokens: countTokens(
+                  `${GENERAL_MODE_SYSTEM_PROMPT}\n${documentQuestionText}`,
+                ),
+                system: GENERAL_MODE_SYSTEM_PROMPT,
+                messages: [{ role: "user", content: documentQuestionText }],
+                abortSignal: runAbortSignal,
+                onFinish({ usage, steps }) {
+                  fallbackInputTokens = usage.inputTokens ?? 0;
+                  fallbackOutputTokens = usage.outputTokens ?? 0;
+                  completedRunTokens = getRunTokenTotal({
+                    steps,
+                    previousTokens: completedRunTokens,
+                  });
+                },
+                onError({ error }) {
+                  fallbackError = error;
+                  fallbackFailed = true;
+                },
+              });
+              for await (const textDelta of fallbackResult.textStream) {
+                generalAnswer += textDelta;
+              }
+            } catch (error) {
+              if (req.signal.aborted) throw error;
+              fallbackFailed = true;
+              fallbackError = error;
+            }
+            documentInputTokens += fallbackInputTokens;
+            documentOutputTokens += fallbackOutputTokens;
+            const fallbackTimedOut =
+              wallClockExceeded ||
+              (fallbackError instanceof Error &&
+                ["AbortError", "TimeoutError"].includes(fallbackError.name));
+            const fallbackRateLimited =
+              isProviderRateLimitError(fallbackError);
+            if (fallbackFailed || !generalAnswer.trim()) {
+              documentAnswerFailed = true;
+              documentAnswer = fallbackTimedOut
+                ? DOCUMENT_ANSWER_TIMEOUT_MESSAGE
+                : fallbackRateLimited
+                  ? PROVIDER_RATE_LIMIT_MESSAGE
+                  : DOCUMENT_ANSWER_FAILURE_MESSAGE;
+              logStructuredEvent("chat.rag.answer.failed", {
+                requestId,
+                chatId,
+                reason: fallbackTimedOut
+                  ? "timeout"
+                  : fallbackRateLimited
+                    ? "rate-limit"
+                    : "general-fallback-failed",
+                errorType:
+                  fallbackError instanceof Error
+                    ? fallbackError.name
+                    : fallbackError === undefined
+                      ? undefined
+                      : typeof fallbackError,
+              });
+            } else {
+              documentAnswer = generalAnswer.trim();
+              documentCitations = [];
+              generalFallbackUsed = true;
+            }
           }
-          const responseText = `${answer || NO_DOCUMENT_ANSWER}${runNotice}`;
+
+          const finalDocumentAnswer =
+            documentAnswer || DOCUMENT_ANSWER_FAILURE_MESSAGE;
+          const finalAnswerPath = documentAnswerFailed
+            ? "error"
+            : documentAnswerUnverified
+              ? "unverified"
+              : generalFallbackUsed
+                ? "general"
+                : documentCitations.length > 0
+                  ? "document"
+                  : "not-in-document";
+          logStructuredEvent("chat.rag.answer.completed", {
+            requestId,
+            chatId,
+            originalQuestion: latestQuestion,
+            intent: questionIntent.intent,
+            answerPath: finalAnswerPath,
+            answerModelCalled: documentAnswerModelCalled,
+            citationCount: documentCitations.length,
+            status:
+              documentAnswerFailed || runStopReason ? "failed" : "completed",
+            latencyMs: Date.now() - startedAt,
+          });
+          sendFinalMetrics(
+            documentAnswerFailed || runStopReason ? "failed" : "completed",
+            documentInputTokens,
+            documentOutputTokens,
+          );
+          await saveMessageToDatabase({
+            chatId,
+            role: "assistant",
+            content: `${finalDocumentAnswer}${runNotice}`,
+            status:
+              documentAnswerFailed || runStopReason ? "failed" : "completed",
+          });
+
+          const answerSource = {
+            mode: finalAnswerPath === "error"
+              ? "error" as const
+              : finalAnswerPath === "unverified"
+                ? "unverified" as const
+                : finalAnswerPath === "general"
+              ? "general" as const
+              : finalAnswerPath === "document"
+                ? "document" as const
+                : "not-in-document" as const,
+            label:
+              documentAnswerFailed
+                ? finalDocumentAnswer
+                : documentAnswerUnverified
+                  ? "Document context used, but citations could not be verified."
+                  : generalFallbackUsed
+                ? "No document source used; this is a general-knowledge answer."
+                : documentCitations.length > 0
+                ? "Document sources are listed below."
+                : "No document source used.",
+          };
+          const queryDiagnosticsPart = documentQueryDiagnostics
+            ? [{
+                type: "data-document-query-diagnostics" as const,
+                data: documentQueryDiagnostics,
+              }]
+            : [];
           writer.write({
             type: "text-delta",
             id: assistantMessageId,
-            delta: responseText,
+            delta: `${finalDocumentAnswer}${runNotice}`,
           });
-          writer.write({ type: "text-end", id: assistantMessageId });
+          writer.write({
+            type: "data-answer-source",
+            data: answerSource,
+          });
           if (documentCitations.length > 0) {
             writer.write({
               type: "data-document-citations",
               data: documentCitations,
             });
           }
+          if (documentQueryDiagnostics) {
+            writer.write({
+              type: "data-document-query-diagnostics",
+              data: documentQueryDiagnostics,
+            });
+          }
+          if (documentRetrievalTrace) {
+            writer.write({
+              type: "data-document-retrieval-trace",
+              data: documentRetrievalTrace,
+            });
+          }
+          writer.write({ type: "text-end", id: assistantMessageId });
 
           const assistantParts: UIMessage["parts"] = [
-            { type: "text", text: responseText },
+            { type: "text", text: `${finalDocumentAnswer}${runNotice}` },
+            { type: "data-answer-source", data: answerSource },
+            ...queryDiagnosticsPart,
             ...(documentCitations.length > 0
               ? [{
                   type: "data-document-citations" as const,
                   data: documentCitations,
+                }]
+              : []),
+            ...(documentRetrievalTrace
+              ? [{
+                  type: "data-document-retrieval-trace" as const,
+                  data: documentRetrievalTrace,
                 }]
               : []),
           ];
@@ -863,33 +1644,126 @@ export async function POST(req: Request) {
         return;
       }
 
+      if (!result) {
+        throw new Error("Chat generation was not started.");
+      }
+
+      const generalSourcePart =
+        generalMode || questionIntent.intent === "general"
+        ? [{
+            type: "data-answer-source" as const,
+            data: {
+              mode: "general" as const,
+              label:
+                "No document source used; this answer may use general knowledge or verified tools.",
+            },
+          }]
+        : [];
+      const generalDiagnosticsPart =
+        (generalMode || questionIntent.intent === "general") &&
+        documentQueryDiagnostics
+        ? [{
+            type: "data-document-query-diagnostics" as const,
+            data: documentQueryDiagnostics,
+          }]
+        : [];
+      const generalTracePart =
+        (generalMode || questionIntent.intent === "general") &&
+        documentRetrievalTrace
+        ? [{
+            type: "data-document-retrieval-trace" as const,
+            data: { ...documentRetrievalTrace, answerModelCalled: false },
+          }]
+        : [];
+      const generalMetadataParts = [
+        ...generalSourcePart,
+        ...generalDiagnosticsPart,
+        ...generalTracePart,
+      ];
+
+      if (generalSourcePart[0]) {
+        writer.write({
+          type: generalSourcePart[0].type,
+          data: generalSourcePart[0].data,
+        });
+      }
+      if (generalDiagnosticsPart[0]) {
+        writer.write({
+          type: generalDiagnosticsPart[0].type,
+          data: generalDiagnosticsPart[0].data,
+        });
+      }
+      if (generalTracePart[0]) {
+        writer.write({
+          type: generalTracePart[0].type,
+          data: generalTracePart[0].data,
+        });
+      }
+
       writer.merge(
         toUIMessageStream({
           stream: result.stream,
           tools,
           originalMessages: trustedMessages,
-          onError: () =>
-            "The assistant encountered an unexpected error. Any verified partial results remain above; please try again.",
+          onError: (error) => {
+            if (
+              !documentMode &&
+              (generalFailureResponseWritten ||
+                generalModelFinalAnswer ||
+                formatReadOnlyToolResultFallback([
+                  ...successfulToolResults.values(),
+                ]) !== null)
+            ) {
+              return "";
+            }
+            const serviceError = isProviderRateLimitError(error)
+              ? PROVIDER_RATE_LIMIT_MESSAGE
+              : "The assistant encountered an unexpected error. Any verified partial results remain above; please try again.";
+            return documentMode
+              ? serviceError
+              : getGeneralAnswerFallback(latestQuestion, serviceError);
+          },
           async onEnd({ messages: completedMessages }) {
             try {
-              const checkpointMessages =
+              let checkpointMessages = completedMessages;
+              if (generalMetadataParts.length > 0) {
+                checkpointMessages = completedMessages.map((message, index) => {
+                  if (
+                    index !== completedMessages.length - 1 ||
+                    message.role !== "assistant"
+                  ) {
+                    return message;
+                  }
+                  const parts = [...message.parts];
+                  for (const metadataPart of generalMetadataParts) {
+                    if (!parts.some((part) => part.type === metadataPart.type)) {
+                      parts.push(metadataPart);
+                    }
+                  }
+                  return {
+                    ...message,
+                    parts,
+                  };
+                });
+              }
+              const finalMessages =
                 runNoticeMessageId &&
-                !completedMessages.some(
+                !checkpointMessages.some(
                   (message) => message.id === runNoticeMessageId,
                 )
                   ? [
-                      ...completedMessages,
+                      ...checkpointMessages,
                       {
                         id: runNoticeMessageId,
                         role: "assistant" as const,
                         parts: [{ type: "text" as const, text: runNotice }],
                       },
                     ]
-                  : completedMessages;
+                  : checkpointMessages;
               await finishChatRun({
                 chatId,
                 userId,
-                messages: checkpointMessages,
+                messages: finalMessages,
                 stepCount: completedSteps,
                 runTokenCount: completedRunTokens,
               });

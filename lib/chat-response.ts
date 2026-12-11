@@ -1,0 +1,132 @@
+export const GENERAL_EMPTY_RESPONSE_MESSAGE =
+  "The assistant returned an empty response. Please try again.";
+export const LIVE_INFORMATION_UNAVAILABLE_MESSAGE =
+  "I can't provide live information right now.";
+
+const READ_ONLY_TOOL_NAMES = new Set([
+  "calculator",
+  "get_order_details",
+  "get_recent_usage",
+  "get_time",
+  "get_weather",
+  "search_notes",
+  "search_refund_policy",
+]);
+const MAX_TOOL_FALLBACK_CHARACTERS = 12_000;
+
+const LIVE_INFORMATION_QUESTION =
+  /\b(?:weather|forecast|stock prices?|market prices?|latest news|current news|traffic conditions?)\b/i;
+
+export type ToolResultForFallback = {
+  toolCallId: string;
+  toolName: string;
+  output: unknown;
+};
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function getToolResultValue(output: unknown) {
+  if (
+    isRecord(output) &&
+    output.type === "json" &&
+    "value" in output
+  ) {
+    return output.value;
+  }
+  return output;
+}
+
+export function formatReadOnlyToolResultFallback(
+  results: ToolResultForFallback[],
+) {
+  const seenToolCalls = new Set<string>();
+  const renderedResults: Array<{ toolName: string; json: string }> = [];
+  let totalCharacters = 0;
+
+  for (const result of results) {
+    if (
+      !READ_ONLY_TOOL_NAMES.has(result.toolName) ||
+      seenToolCalls.has(result.toolCallId)
+    ) {
+      continue;
+    }
+
+    seenToolCalls.add(result.toolCallId);
+    if (
+      isRecord(result.output) &&
+      typeof result.output.type === "string" &&
+      result.output.type.startsWith("error-")
+    ) {
+      continue;
+    }
+    const value = getToolResultValue(result.output);
+    if (isRecord(value) && value.ok === false) continue;
+
+    const json = JSON.stringify(value, null, 2);
+    if (
+      json === undefined ||
+      totalCharacters + json.length > MAX_TOOL_FALLBACK_CHARACTERS
+    ) {
+      continue;
+    }
+
+    totalCharacters += json.length;
+    renderedResults.push({ toolName: result.toolName, json });
+  }
+
+  if (renderedResults.length === 0) return null;
+
+  const sections = renderedResults.map(
+    ({ toolName, json }) => `**${toolName}**\n\`\`\`json\n${json}\n\`\`\``,
+  );
+  return [
+    renderedResults.length === 1
+      ? "The model could not finish a response. The following successful tool result is shown exactly as returned by the tool, not as model-generated text:"
+      : "The model could not finish a response. The following successful tool results are shown exactly as returned by the tools, not as model-generated text:",
+    "",
+    ...sections.flatMap((section, index) =>
+      index === 0 ? [section] : ["", section],
+    ),
+  ].join("\n");
+}
+
+export function getToolResultFallbackForCompletion({
+  results,
+  modelText,
+  finishReason,
+}: {
+  results: ToolResultForFallback[];
+  modelText: string;
+  finishReason: string;
+}) {
+  const modelProducedFinalAnswer =
+    Boolean(modelText.trim()) &&
+    finishReason !== "tool-calls" &&
+    finishReason !== "error" &&
+    finishReason !== "content-filter";
+  return modelProducedFinalAnswer
+    ? null
+    : formatReadOnlyToolResultFallback(results);
+}
+
+function needsLiveInformation(question: string) {
+  return LIVE_INFORMATION_QUESTION.test(question);
+}
+
+export function getGeneralAnswerFallback(
+  question: string,
+  modelFailureMessage?: string,
+) {
+  if (modelFailureMessage) {
+    return needsLiveInformation(question) &&
+      !modelFailureMessage.includes(LIVE_INFORMATION_UNAVAILABLE_MESSAGE)
+      ? `${modelFailureMessage} I can't provide live information right now.`
+      : modelFailureMessage;
+  }
+  if (needsLiveInformation(question)) {
+    return LIVE_INFORMATION_UNAVAILABLE_MESSAGE;
+  }
+  return GENERAL_EMPTY_RESPONSE_MESSAGE;
+}

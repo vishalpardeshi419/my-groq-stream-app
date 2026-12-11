@@ -1,6 +1,8 @@
 "use client";
 
 import { FormEvent, useState } from "react";
+import type { RetrievalTrace } from "@/lib/rag/retrieval-trace";
+import { RetrievalTracePanel } from "./retrieval-trace-panel";
 
 type UploadResult = {
   documentId: string;
@@ -19,6 +21,9 @@ type SearchResult = {
   content: string;
   token_count: number;
   similarity: number;
+  hybrid_score: number;
+  vector_rank: number | null;
+  keyword_rank: number | null;
 };
 
 type AnswerCitation = {
@@ -29,10 +34,63 @@ type AnswerCitation = {
   sectionTitle: string | null;
 };
 
+type SubQueryDiagnostic = {
+  query: string;
+  passedThreshold: boolean;
+  candidateCount: number;
+  topCandidates: Array<{
+    rank: number;
+    chunkId: string;
+    pageNumber: number | null;
+    similarity: number;
+    rrfScore: number;
+  }>;
+};
+
 type AnswerResult = {
   answer: string;
   citations: AnswerCitation[];
+  answerPath: "document" | "not-in-document";
+  sourceLabel: string;
+  queryDiagnostics: {
+    cleanedQuestion: string;
+    decompositionAttempted: boolean;
+    decomposed: boolean;
+    fallback: boolean;
+    subQueries: string[];
+    subQueryResults: SubQueryDiagnostic[];
+  };
+  retrievalTrace: RetrievalTrace;
 };
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object";
+}
+
+function isRetrievalTrace(value: unknown): value is RetrievalTrace {
+  if (!isRecord(value)) return false;
+  const trace = value;
+  const query = trace.query;
+  const method = trace.method;
+  return (
+    typeof trace.answerModelCalled === "boolean" &&
+    typeof trace.promptContext === "string" &&
+    Array.isArray(trace.vectorCandidates) &&
+    Array.isArray(trace.keywordCandidates) &&
+    Array.isArray(trace.fusedCandidates) &&
+    Array.isArray(trace.promptChunks) &&
+    isRecord(query) &&
+    typeof query.original === "string" &&
+    typeof query.search === "string" &&
+    typeof query.rewritten === "boolean" &&
+    isRecord(method) &&
+    typeof method.vectorRanking === "string" &&
+    typeof method.keywordRanking === "string" &&
+    typeof method.fusion === "string" &&
+    typeof method.rrfConstant === "number" &&
+    typeof method.rerankingEnabled === "boolean"
+  );
+}
 
 async function readJson(response: Response) {
   return (await response.json()) as Record<string, unknown>;
@@ -45,6 +103,8 @@ export function DocumentWorkspace() {
   const [results, setResults] = useState<SearchResult[]>([]);
   const [answerQuery, setAnswerQuery] = useState("");
   const [answerResult, setAnswerResult] = useState<AnswerResult | null>(null);
+  const [answerErrorTrace, setAnswerErrorTrace] = useState<RetrievalTrace | null>(null);
+  const [answerErrorRequestId, setAnswerErrorRequestId] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [answerError, setAnswerError] = useState("");
   const [status, setStatus] = useState("");
@@ -132,6 +192,8 @@ export function DocumentWorkspace() {
   async function askDocuments(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setAnswerError("");
+    setAnswerErrorTrace(null);
+    setAnswerErrorRequestId(null);
     setAnswerResult(null);
     setIsAnswering(true);
     try {
@@ -142,6 +204,12 @@ export function DocumentWorkspace() {
       });
       const body = await readJson(response);
       if (!response.ok) {
+        if (typeof body.requestId === "string") {
+          setAnswerErrorRequestId(body.requestId);
+        }
+        if (isRetrievalTrace(body.retrievalTrace)) {
+          setAnswerErrorTrace(body.retrievalTrace);
+        }
         throw new Error(
           typeof body.error === "string"
             ? body.error
@@ -224,12 +292,15 @@ export function DocumentWorkspace() {
         {answerResult && (
           <div className="space-y-3 rounded bg-zinc-50 p-4 dark:bg-zinc-900">
             <p className="whitespace-pre-wrap text-sm">{answerResult.answer}</p>
+            <p className="border-t border-zinc-200 pt-2 text-xs text-zinc-600 dark:border-zinc-800 dark:text-zinc-400">
+              Source: {answerResult.sourceLabel}
+            </p>
             {answerResult.citations.length > 0 && (
               <div className="space-y-1 border-t border-zinc-200 pt-3 dark:border-zinc-800">
                 <h3 className="text-xs font-semibold uppercase tracking-wide text-zinc-600 dark:text-zinc-400">
                   Sources
                 </h3>
-                <ol className="space-y-1 text-sm">
+                <ul className="list-none space-y-1 text-sm">
                   {answerResult.citations.map((citation) => (
                     <li key={citation.id}>
                       <span className="font-medium">[{citation.id}]</span>{" "}
@@ -239,15 +310,57 @@ export function DocumentWorkspace() {
                       {citation.sectionTitle && ` · ${citation.sectionTitle}`}
                     </li>
                   ))}
-                </ol>
+                </ul>
               </div>
             )}
+            {answerResult.queryDiagnostics.subQueryResults.length > 0 && (
+              <details className="border-t border-zinc-200 pt-2 text-xs dark:border-zinc-800">
+                <summary className="cursor-pointer font-medium">
+                  Query decomposition and relevance
+                </summary>
+                <ol className="mt-2 space-y-2">
+                  {answerResult.queryDiagnostics.subQueryResults.map(
+                    (diagnostic, queryIndex) => (
+                      <li key={`${queryIndex}-${diagnostic.query}`}>
+                        <p>
+                          {diagnostic.passedThreshold
+                            ? "Covered"
+                            : "Not covered"}{" "}
+                          · {diagnostic.query}
+                        </p>
+                        <ol className="ml-4 list-decimal">
+                          {diagnostic.topCandidates.map((candidate) => (
+                            <li key={candidate.chunkId}>
+                              #{candidate.rank} · Page{" "}
+                              {candidate.pageNumber ?? "unknown"} · similarity{" "}
+                              {candidate.similarity.toFixed(3)} · RRF{" "}
+                              {candidate.rrfScore.toFixed(6)}
+                            </li>
+                          ))}
+                        </ol>
+                      </li>
+                    ),
+                  )}
+                </ol>
+              </details>
+            )}
+            <RetrievalTracePanel trace={answerResult.retrievalTrace} />
           </div>
         )}
         {answerError && (
-          <p role="alert" className="text-sm text-red-600">
-            {answerError}
-          </p>
+          <>
+            <p role="alert" className="text-sm text-red-600">
+              {answerError}
+            </p>
+            {answerErrorRequestId && (
+              <p className="text-xs text-zinc-500">
+                Request ID: {answerErrorRequestId}
+              </p>
+            )}
+            {answerErrorTrace && (
+              <RetrievalTracePanel trace={answerErrorTrace} />
+            )}
+          </>
         )}
       </section>
 
@@ -283,7 +396,14 @@ export function DocumentWorkspace() {
                     <span>Page {result.page_number}</span>
                   )}
                   {result.section_title && <span>{result.section_title}</span>}
-                  <span>Similarity {result.similarity.toFixed(3)}</span>
+                  <span>RRF {result.hybrid_score.toFixed(4)}</span>
+                  {result.vector_rank != null && (
+                    <span>Vector rank {result.vector_rank}</span>
+                  )}
+                  {result.keyword_rank != null && (
+                    <span>Keyword rank {result.keyword_rank}</span>
+                  )}
+                  <span>Cosine similarity {result.similarity.toFixed(3)}</span>
                 </div>
                 <p className="whitespace-pre-wrap text-sm">{result.content}</p>
               </li>
