@@ -11,6 +11,7 @@ import {
   getRecord,
   getCurrentTime,
   getOrderDetails,
+  isRecordUpdateNoop,
   listRecords,
   searchNotes,
   searchRefundPolicy,
@@ -31,10 +32,10 @@ export const CHAT_TOOL_INSTRUCTIONS = [
   "Use search_notes when the user asks about saved notes.",
   "Use search_docs only when the user asks about their uploaded documents. Cite exact source_id values returned by search_docs for claims based on those excerpts. An empty result means no matching chunks were found; a failed search means the documents could not be searched, not that they lack the answer.",
   "Use get_record and list_records to inspect the available demo order records. These records are an in-memory fixture, not durable user data.",
-  "Use update_record only when the user requests a change to a demo order. It always pauses for explicit approval; do not claim a change happened before the tool returns success.",
+  "When the user explicitly requests a supported change to a demo order, call update_record immediately. Do not ask them to type approval in chat: the app will show its Approve/Reject card for a real change. An identical patch is a no-op and needs no approval; explain that no update was necessary. Do not claim a change happened unless the tool reports changed=true.",
   "Use get_weather when the user asks for current weather. If it returns ok=false, explain the error and do not invent weather data.",
   "Use get_recent_usage when the user asks about token usage or recent request performance. This reads only this chat's locally captured usage events.",
-  "For refund questions, search_refund_policy first, then get_order_details. Only call refund_order after confirming the order meets the policy. refund_order is simulated and always requires explicit human approval.",
+  "For refund questions, search_refund_policy first, then get_order_details. Only call refund_order after confirming the order meets the policy. refund_order is simulated and always requires explicit human approval through the app's Approve/Reject card; do not ask for approval in chat.",
 ].join(" ");
 
 const timeInputSchema = z.object({});
@@ -442,9 +443,11 @@ export function createChatTools(
     }),
     update_record: tool({
       description:
-        "Propose a narrowly scoped update to an in-memory demo order. Always requires explicit human approval; no change occurs before approval.",
+        "Update allowlisted fields on an in-memory demo order. A real change requires explicit human approval; an identical patch returns a no-op result without approval or a write.",
       inputSchema: updateRecordInputSchema,
-      needsApproval: requiresChatToolApproval("update_record"),
+      needsApproval: ({ record_id, patch }) =>
+        requiresChatToolApproval("update_record") &&
+        !isRecordUpdateNoop(record_id, patch),
       execute: async ({ record_id, patch }, { abortSignal }) =>
         executeTool(
           "update_record",
@@ -498,4 +501,30 @@ export function validateChatToolInput(toolName: string, input: unknown) {
       toolName as keyof typeof CHAT_TOOL_INPUT_SCHEMAS
     ];
   return schema.parse(input);
+}
+
+export function getRequiredInitialToolChoice(
+  question: string,
+  isToolIntent: boolean,
+  stepNumber: number,
+) {
+  const normalized = question.trim();
+  const isAdviceQuestion =
+    /^(?:how|what|when|where|why|should|can i|could i)\b/i.test(normalized);
+  const asksForSupportedChange =
+    /\b(?:update|change|modify|set)\b/i.test(normalized) &&
+    (DEMO_ORDER_STATUSES.some((status) =>
+      new RegExp(`\\b${status}\\b`, "i").test(normalized),
+    ) || /\bopened\b|\bunopened\b/i.test(normalized));
+
+  if (
+    !isToolIntent ||
+    stepNumber !== 0 ||
+    isAdviceQuestion ||
+    !asksForSupportedChange
+  ) {
+    return undefined;
+  }
+
+  return { type: "tool" as const, toolName: "update_record" as const };
 }

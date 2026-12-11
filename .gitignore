@@ -2,6 +2,7 @@
 
 # dependencies
 /node_modules
+/mcp/search-docs/node_modules
 /.pnp
 .pnp.*
 .yarn/*

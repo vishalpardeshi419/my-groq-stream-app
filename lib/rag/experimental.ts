@@ -8,7 +8,7 @@ type RerankableChunk = {
   content: string;
 };
 
-export type QuestionIntent = "document" | "general" | "ambiguous";
+export type QuestionIntent = "document" | "general" | "tool" | "ambiguous";
 
 export function classifyQuestionIntent(question: string): {
   intent: QuestionIntent;
@@ -17,6 +17,7 @@ export function classifyQuestionIntent(question: string): {
     | "explicit-general"
     | "casual-greeting"
     | "unrelated-general"
+    | "application-data"
     | "ambiguous";
 } {
   const normalized = cleanQuestionForRetrieval(question);
@@ -44,8 +45,29 @@ export function classifyQuestionIntent(question: string): {
   ) {
     return { intent: "general", reason: "unrelated-general" };
   }
+  const hasDemoEntity = /\bdemo\s+(?:orders?|records?)\b/i.test(normalized);
+  const hasIdentifiedEntity =
+    /\b(?:orders?|records?)\s+(?:id\s*)?#?\s*[a-z0-9_-]*\d[a-z0-9_-]*\b/i.test(
+      normalized,
+    );
+  const isListRequest =
+    /\b(?:list|show)\s+(?:all\s+)?(?:orders?|records?)\b/i.test(normalized);
+  const hasApplicationAction =
+    /\b(?:show|give|get|find|look\s*up|lookup|check|view|fetch|retrieve|tell|update|change|modify|set|refund|list)\b/i.test(
+      normalized,
+    );
+  if (
+    hasApplicationAction &&
+    (hasDemoEntity || hasIdentifiedEntity || isListRequest)
+  ) {
+    return { intent: "tool", reason: "application-data" };
+  }
 
   return { intent: "ambiguous", reason: "ambiguous" };
+}
+
+export function shouldRetrieveDocuments(intent: QuestionIntent) {
+  return intent === "document" || intent === "ambiguous";
 }
 
 const rerankResponseSchema = z.object({

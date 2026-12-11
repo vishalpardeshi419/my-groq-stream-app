@@ -188,14 +188,43 @@ export type DemoOrderUpdate = Partial<
   Pick<DemoOrderRecord, "status" | "opened">
 >;
 
+export function isRecordUpdateNoop(
+  recordId: string,
+  patch: DemoOrderUpdate,
+) {
+  const order = orders[recordId];
+  return (
+    order !== undefined &&
+    (patch.status !== undefined || patch.opened !== undefined) &&
+    (patch.status === undefined || order.status === patch.status) &&
+    (patch.opened === undefined || order.opened === patch.opened)
+  );
+}
+
 export function updateRecord(recordId: string, patch: DemoOrderUpdate) {
   const order = orders[recordId];
   if (!order) {
     return { ok: false as const, error: `Record ${recordId} was not found.` };
   }
 
+  if (isRecordUpdateNoop(recordId, patch)) {
+    const message =
+      patch.status !== undefined && patch.opened === undefined
+        ? `Order ${recordId} is already ${order.status}. No update was necessary.`
+        : patch.opened !== undefined && patch.status === undefined
+          ? `Order ${recordId} already has opened=${order.opened}. No update was necessary.`
+          : `Order ${recordId} already matches the requested values. No update was necessary.`;
+    return {
+      ok: true as const,
+      changed: false as const,
+      message,
+      record: { recordId, ...order },
+    };
+  }
+
   Object.assign(order, patch);
-  return getRecord(recordId);
+  const result = getRecord(recordId);
+  return result.ok ? { ...result, changed: true as const } : result;
 }
 
 export function simulateRefund(orderId: string, amount: number) {

@@ -20,8 +20,12 @@ import { RuntimeLogsPanel } from "@/components/runtime-logs-panel";
 import type { RetrievalTrace } from "@/lib/rag/retrieval-trace";
 import { RetrievalTracePanel } from "@/components/retrieval-trace-panel";
 import {
+  claimApprovalDecision,
+  getApprovalResponsesForResume,
+  shouldSubmitApprovalResumeOnce,
+} from "@/lib/chat-approval-ui";
+import {
   DefaultChatTransport,
-  lastAssistantMessageIsCompleteWithApprovalResponses,
   type UIMessage,
 } from "ai";
 
@@ -74,20 +78,11 @@ type ChatData = {
   "answer-source": AnswerSourceInfo;
   "document-query-diagnostics": DocumentQueryDiagnostic[];
 };
-type ChatApprovalResponse = {
-  id: string;
-  approved: boolean;
-  reason?: string;
-  input?: unknown;
-};
 type ChatMessage = UIMessage<unknown, ChatData>;
 type ChatToolPart = Extract<
   ChatMessage["parts"][number],
   { type: `tool-${string}` }
 >;
-
-const defaultDeclineReason =
-  "Policy requires manager sign-off for amounts over ₹1,000.";
 
 function isToolPart(
   part: ChatMessage["parts"][number],
@@ -129,10 +124,12 @@ export default function ChatComponent() {
   const [restoreError, setRestoreError] = useState("");
   const [editingApprovalId, setEditingApprovalId] = useState<string | null>(null);
   const [editedInputs, setEditedInputs] = useState<Record<string, string>>({});
-  const [declineReason, setDeclineReason] = useState(defaultDeclineReason);
-  const [approvalResponses, setApprovalResponses] = useState<
-    ChatApprovalResponse[]
-  >([]);
+  const [declineReason, setDeclineReason] = useState("");
+  const [submittingApprovalIds, setSubmittingApprovalIds] = useState<Set<string>>(
+    () => new Set(),
+  );
+  const approvalResumeGateRef = useRef({ armed: false });
+  const submittedApprovalIdsRef = useRef(new Set<string>());
   const chatScrollRef = useRef<HTMLDivElement>(null);
   const shouldFollowChatRef = useRef(true);
   const transport = useMemo(
@@ -140,6 +137,7 @@ export default function ChatComponent() {
       api: "/api/chat",
       prepareSendMessagesRequest: ({ messages }) => {
         const latestMessage = messages.at(-1);
+        const approvalResponses = getApprovalResponsesForResume(messages);
         if (
           approvalResponses.length > 0 &&
           latestMessage?.role === "assistant"
@@ -157,7 +155,7 @@ export default function ChatComponent() {
         };
       },
     }),
-    [approvalResponses, chatId, generalMode],
+    [chatId, generalMode],
   );
   const {
     messages,
@@ -169,12 +167,24 @@ export default function ChatComponent() {
     addToolApprovalResponse,
   } = useChat<ChatMessage>({
     transport,
-    sendAutomaticallyWhen: lastAssistantMessageIsCompleteWithApprovalResponses,
+    sendAutomaticallyWhen: ({ messages: currentMessages }) =>
+      shouldSubmitApprovalResumeOnce(
+        approvalResumeGateRef.current,
+        currentMessages,
+      ),
     onError: (err) => {
       console.error("UI Stream disconnect:", err);
+      approvalResumeGateRef.current.armed = false;
+      submittedApprovalIdsRef.current.clear();
+      setSubmittingApprovalIds(new Set());
+      setRestoreError(
+        "The approval decision could not be completed. Refresh the conversation and check its saved status before trying again.",
+      );
     },
     onFinish() {
-      setApprovalResponses([]);
+      approvalResumeGateRef.current.armed = false;
+      submittedApprovalIdsRef.current.clear();
+      setSubmittingApprovalIds(new Set());
     },
     onData(dataPart) {
       if (dataPart.type === "data-token-audit") {
@@ -265,7 +275,9 @@ export default function ChatComponent() {
 
       setMessages([]);
       setInput("");
-      setApprovalResponses([]);
+      approvalResumeGateRef.current.armed = false;
+      submittedApprovalIdsRef.current.clear();
+      setSubmittingApprovalIds(new Set());
       setEditedInputs({});
       setEditingApprovalId(null);
       setAuditMetrics(null);
@@ -293,6 +305,27 @@ export default function ChatComponent() {
     reason?: string;
     editedInput?: unknown;
   }) {
+    const approvalIsPending = messages.some(
+      (message) =>
+        message.role === "assistant" &&
+        message.parts.some(
+          (part) =>
+            isToolPart(part) &&
+            part.state === "approval-requested" &&
+            part.approval.id === approvalId,
+        ),
+    );
+    if (!approvalIsPending) {
+      setRestoreError("This approval request is no longer pending.");
+      return;
+    }
+    if (!claimApprovalDecision(submittedApprovalIdsRef.current, approvalId)) {
+      return;
+    }
+
+    setSubmittingApprovalIds((current) => new Set(current).add(approvalId));
+    approvalResumeGateRef.current.armed = true;
+
     if (editedInput !== undefined) {
       setMessages((currentMessages) =>
         currentMessages.map((message) => ({
@@ -312,17 +345,6 @@ export default function ChatComponent() {
     }
 
     try {
-      setApprovalResponses((current) => [
-        ...current.filter(
-          (response) => response.id !== approvalId,
-        ),
-        {
-          id: approvalId,
-          approved,
-          ...(reason ? { reason } : {}),
-          ...(editedInput !== undefined ? { input: editedInput } : {}),
-        },
-      ]);
       await addToolApprovalResponse({
         id: approvalId,
         approved,
@@ -330,9 +352,13 @@ export default function ChatComponent() {
       });
       setEditingApprovalId(null);
     } catch (approvalError) {
-      setApprovalResponses((current) =>
-        current.filter((response) => response.id !== approvalId),
-      );
+      submittedApprovalIdsRef.current.delete(approvalId);
+      approvalResumeGateRef.current.armed = false;
+      setSubmittingApprovalIds((current) => {
+        const next = new Set(current);
+        next.delete(approvalId);
+        return next;
+      });
       setRestoreError(
         approvalError instanceof Error
           ? approvalError.message
@@ -699,7 +725,10 @@ export default function ChatComponent() {
                             <div className="flex flex-wrap gap-2">
                               <button
                                 type="button"
-                                disabled={isLoading}
+                                disabled={
+                                  isLoading ||
+                                  submittingApprovalIds.has(approval.id)
+                                }
                                 onClick={() => {
                                   try {
                                     const nextInput = JSON.parse(
@@ -738,11 +767,12 @@ export default function ChatComponent() {
                               className="block text-xs font-medium"
                               htmlFor={`decline-reason-${approval.id}`}
                             >
-                              If rejecting, tell the assistant why
+                              Optional note for this decision
                             </label>
                             <textarea
                               id={`decline-reason-${approval.id}`}
                               value={declineReason}
+                              placeholder="Optional"
                               onChange={(event) =>
                                 setDeclineReason(event.currentTarget.value)
                               }
@@ -752,7 +782,10 @@ export default function ChatComponent() {
                             <div className="flex flex-wrap gap-2">
                               <button
                                 type="button"
-                                disabled={isLoading}
+                                disabled={
+                                  isLoading ||
+                                  submittingApprovalIds.has(approval.id)
+                                }
                                 onClick={() =>
                                   void respondToApproval({
                                     approvalId: approval.id,
@@ -774,12 +807,19 @@ export default function ChatComponent() {
                               </button>
                               <button
                                 type="button"
-                                disabled={isLoading || !declineReason.trim()}
+                                disabled={
+                                  isLoading ||
+                                  submittingApprovalIds.has(approval.id)
+                                }
                                 onClick={() =>
                                   void respondToApproval({
                                     approvalId: approval.id,
                                     approved: false,
-                                    reason: `User declined: ${declineReason.trim()}`,
+                                    ...(declineReason.trim()
+                                      ? {
+                                          reason: `User declined: ${declineReason.trim()}`,
+                                        }
+                                      : {}),
                                   })
                                 }
                                 className="inline-flex items-center gap-1 rounded bg-red-600 px-3 py-1.5 text-xs text-white disabled:opacity-50"

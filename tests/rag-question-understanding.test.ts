@@ -4,6 +4,7 @@ import {
   classifyQuestionIntent,
   parseQuestionDecomposition,
   planQuestionForRetrieval,
+  shouldRetrieveDocuments,
   type QuestionIntent,
 } from "../lib/rag/experimental";
 import { GENERAL_MODE_INSTRUCTIONS } from "../lib/prompts";
@@ -49,6 +50,7 @@ test("Test 1: Simple document question - one retrieval query, grounded answer, c
   const intent = classifyQuestionIntent(question);
   assert.equal(intent.intent, "ambiguous");
   assert.equal(intent.reason, "ambiguous");
+  assert.equal(shouldRetrieveDocuments(intent.intent), true);
 
   const plan = await planQuestionForRetrieval(question, {
     generate: async () =>
@@ -342,6 +344,7 @@ test("Test 5: Unrelated general question - general mode only when explicitly per
   const intent = classifyQuestionIntent(question);
   assert.equal(intent.intent, "general");
   assert.equal(intent.reason, "unrelated-general");
+  assert.equal(shouldRetrieveDocuments(intent.intent), false);
 
   // General intent: always general, no document retrieval needed
   const pathNoGeneral = determineAnswerPath(0, intent.intent, false);
@@ -371,6 +374,55 @@ test("standalone greetings route to general chat without document citation check
   }
 
   assert.equal(classifyQuestionIntent("Hi, what is a closure?").intent, "ambiguous");
+});
+
+test("order and record lookups use the tool-enabled route instead of RAG", () => {
+  const questions = [
+    "Show me the details of demo order 123.",
+    "Check the status of record 123.",
+    "Update record 123 so it is marked delivered.",
+  ];
+
+  for (const question of questions) {
+    const intent = classifyQuestionIntent(question);
+    assert.equal(intent.intent, "tool");
+    assert.equal(intent.reason, "application-data");
+    assert.equal(shouldRetrieveDocuments(intent.intent), false);
+    assert.equal(determineAnswerPath(1, intent.intent, false), "general");
+  }
+
+  assert.equal(
+    classifyQuestionIntent("What details should an order form contain?").intent,
+    "ambiguous",
+  );
+});
+
+test("mixed document and order questions retain RAG decomposition", async () => {
+  const question =
+    "According to the uploaded document, compare its refund policy with demo order 123.";
+  const intent = classifyQuestionIntent(question);
+
+  assert.equal(intent.intent, "document");
+  assert.equal(shouldRetrieveDocuments(intent.intent), true);
+
+  const plan = await planQuestionForRetrieval(question, {
+    generate: async () =>
+      JSON.stringify({
+        needs_split: true,
+        sub_queries: [
+          "What refund policy does the uploaded document describe?",
+          "What are the details of demo order 123?",
+        ],
+      }),
+  });
+
+  assert.equal(plan.decompositionAttempted, true);
+  assert.equal(plan.decomposed, true);
+  assert.equal(plan.subQueries.length, 2);
+  assert.equal(
+    determineAnswerPath(1, intent.intent, false),
+    "document",
+  );
 });
 
 test("General mode simple question has a non-empty error when generation is empty", () => {

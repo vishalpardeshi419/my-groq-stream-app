@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import type { UIMessage } from "ai";
 import { type QueryResultRow } from "pg";
 import { getDatabasePool } from "@/lib/database";
+import { isRecordUpdateNoop, updateRecord } from "@/lib/agent-tools";
 
 export type PendingToolCall = {
   approvalId: string;
@@ -136,7 +137,7 @@ function expectUserMessage(message: UIMessage) {
 }
 
 function prepareMessageTransition(
-  session: Pick<ChatSession, "messages" | "stepCount" | "runTokenCount" | "status"> | null,
+  session: Pick<ChatSession, "messages" | "pendingToolCalls" | "stepCount" | "runTokenCount" | "status"> | null,
   message: UIMessage,
 ): SessionTransition {
   expectUserMessage(message);
@@ -157,6 +158,74 @@ function prepareMessageTransition(
 
   if (session.status === "running") {
     throw new Error("This chat session is already processing a request.");
+  }
+  if (session.status === "awaiting_approval") {
+    const pendingToolCalls =
+      "pendingToolCalls" in session
+        ? session.pendingToolCalls
+        : [];
+    const staleNoOpCalls = pendingToolCalls.filter((pendingToolCall) => {
+      if (pendingToolCall.toolName !== "update_record") return false;
+      if (!pendingToolCall.input || typeof pendingToolCall.input !== "object") {
+        return false;
+      }
+      const input = pendingToolCall.input as {
+        record_id?: unknown;
+        patch?: unknown;
+      };
+      if (
+        typeof input.record_id !== "string" ||
+        !input.patch ||
+        typeof input.patch !== "object"
+      ) {
+        return false;
+      }
+      return isRecordUpdateNoop(
+        input.record_id,
+        input.patch as Parameters<typeof isRecordUpdateNoop>[1],
+      );
+    });
+
+    if (
+      pendingToolCalls.length === 0 ||
+      staleNoOpCalls.length !== pendingToolCalls.length
+    ) {
+      throw new Error("This chat session is not ready for a new message.");
+    }
+
+    const sanitizedMessages = structuredClone(session.messages);
+    for (const staleCall of staleNoOpCalls) {
+      const input = staleCall.input as {
+        record_id: string;
+        patch: Parameters<typeof isRecordUpdateNoop>[1];
+      };
+      const output = updateRecord(input.record_id, input.patch);
+      for (const savedMessage of sanitizedMessages) {
+        if (savedMessage.role !== "assistant") continue;
+        for (let partIndex = 0; partIndex < savedMessage.parts.length; partIndex += 1) {
+          const part = savedMessage.parts[partIndex];
+          if (
+            isToolPart(part) &&
+            part.toolCallId === staleCall.toolCallId &&
+            part.state === "approval-requested"
+          ) {
+            savedMessage.parts[partIndex] = {
+              type: part.type,
+              toolCallId: part.toolCallId,
+              state: "output-available",
+              input: part.input,
+              output,
+            };
+          }
+        }
+      }
+    }
+
+    return {
+      messages: [...sanitizedMessages, message],
+      stepCount: 0,
+      runTokenCount: 0,
+    };
   }
   if (session.status !== "ready") {
     throw new Error("This chat session is not ready for a new message.");

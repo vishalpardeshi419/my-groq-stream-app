@@ -6,25 +6,36 @@ import { getDatabasePool } from "../lib/database";
 import { createAgentToolExecutor } from "../lib/agent-tool-executor";
 import {
   getRecord,
+  isRecordUpdateNoop,
   listRecords,
   updateRecord,
 } from "../lib/agent-tools";
 import {
   CHAT_TOOL_INPUT_SCHEMAS,
   createChatTools,
+  getRequiredInitialToolChoice,
   searchDocs,
   validateChatToolInput,
 } from "../lib/chat-tools";
+import { resolveApprovalResume } from "../lib/chat-approval-resume";
+import {
+  claimApprovalDecision,
+  getApprovalResponsesForResume,
+  shouldSubmitApprovalResumeOnce,
+} from "../lib/chat-approval-ui";
 import {
   CHAT_TOOL_RISK_CLASSIFICATION,
   getChatToolRiskClass,
 } from "../lib/chat-tool-risk";
 import {
+  beginChatRun,
   ChatSessionRunningError,
   deleteChatSession,
+  finishChatRun,
   prepareSessionTransition,
   type ApprovalResponse,
 } from "../lib/chat-session-store";
+import { getNoOpUpdateCompletion } from "../lib/chat-response";
 import {
   MAX_TOOL_STEPS,
   isRunTokenBudgetExceeded,
@@ -218,13 +229,284 @@ test("read-only tools execute automatically while writes and external actions re
   const tools = createChatTools("00000000-0000-4000-8000-000000000001");
   assert.equal(tools.get_record.needsApproval, undefined);
   assert.equal(tools.list_records.needsApproval, undefined);
-  assert.equal(tools.update_record.needsApproval, true);
+  assert.equal(typeof tools.update_record.needsApproval, "function");
   assert.equal(tools.refund_order.needsApproval, true);
   assert.equal(getChatToolRiskClass("future_unknown_tool"), "external-action");
   assert.deepEqual(
     Object.keys(CHAT_TOOL_INPUT_SCHEMAS).sort(),
     Object.keys(CHAT_TOOL_RISK_CLASSIFICATION).sort(),
   );
+});
+
+test("updateRecord reports identical patches as no-ops and changes real patches", () => {
+  const before = getRecord("123");
+  assert.equal(before.ok, true);
+  if (!before.ok) return;
+
+  try {
+    assert.equal(
+      isRecordUpdateNoop("123", {
+        status: before.record.status,
+        opened: before.record.opened,
+      }),
+      true,
+    );
+    const noOp = updateRecord("123", {
+      status: before.record.status,
+      opened: before.record.opened,
+    });
+    assert.equal(noOp.ok, true);
+    if (noOp.ok) {
+      assert.equal(noOp.changed, false);
+      assert.match(noOp.message, /No update was necessary/);
+    }
+    assert.deepEqual(getRecord("123"), before);
+
+    const changed = updateRecord("123", {
+      opened: !before.record.opened,
+    });
+    assert.equal(changed.ok, true);
+    if (changed.ok) assert.equal(changed.changed, true);
+    assert.equal(isRecordUpdateNoop("123", {
+      opened: !before.record.opened,
+    }), true);
+  } finally {
+    updateRecord("123", {
+      status: before.record.status,
+      opened: before.record.opened,
+    });
+  }
+});
+
+test("an explicit supported order update produces the approval tool card", async () => {
+  const question =
+    "Please update demo order 123 and change its status to shipped.";
+  const requiredToolChoice = getRequiredInitialToolChoice(
+    question,
+    true,
+    0,
+  );
+  assert.deepEqual(requiredToolChoice, {
+    type: "tool",
+    toolName: "update_record",
+  });
+  assert.equal(getRequiredInitialToolChoice(question, true, 1), undefined);
+  assert.equal(
+    getRequiredInitialToolChoice("How do I update order 123 to shipped?", true, 0),
+    undefined,
+  );
+
+  const model = new MockLanguageModelV4({
+    doStream: [
+      toolCallStep("update_record", "update-call", {
+        record_id: "123",
+        patch: { status: "shipped" },
+      }),
+    ],
+  });
+  const result = streamText({
+    model,
+    messages: [{ role: "user", content: question }],
+    tools: createChatTools("00000000-0000-4000-8000-000000000001"),
+    prepareStep: ({ stepNumber }) => {
+      const toolChoice = getRequiredInitialToolChoice(
+        question,
+        true,
+        stepNumber,
+      );
+      return toolChoice ? { toolChoice } : undefined;
+    },
+  });
+  const approvalRequest = (await result.content).find(
+    (part) => part.type === "tool-approval-request",
+  );
+  const steps = await result.steps;
+
+  assert.ok(approvalRequest);
+  assert.ok(
+    steps.some((step) =>
+      step.content.some((part) => part.type === "tool-approval-request"),
+    ),
+  );
+  if (approvalRequest?.type === "tool-approval-request") {
+    assert.equal(approvalRequest.toolCall.toolName, "update_record");
+  }
+  const record = getRecord("123");
+  assert.equal(record.ok, true);
+  if (record.ok) assert.equal(record.record.status, "delivered");
+});
+
+test("an update to the current order status skips approval and persists a clear response", async () => {
+  const before = getRecord("123");
+  assert.equal(before.ok, true);
+  if (!before.ok) return;
+
+  const updated = updateRecord("123", { status: "shipped" });
+  assert.equal(updated.ok, true);
+  if (!updated.ok) return;
+
+  const question =
+    "Please update demo order 123 and change its status to shipped.";
+  const model = new MockLanguageModelV4({
+    doStream: [
+      toolCallStep("update_record", "noop-update-call", {
+        record_id: "123",
+        patch: { status: "shipped" },
+      }),
+      textStep("Order 123 is already shipped. No update was necessary."),
+    ],
+  });
+  const result = streamText({
+    model,
+    messages: [{ role: "user", content: question }],
+    tools: createChatTools("00000000-0000-4000-8000-000000000001"),
+    prepareStep: ({ stepNumber }) => {
+      const toolChoice = getRequiredInitialToolChoice(
+        question,
+        true,
+        stepNumber,
+      );
+      return toolChoice ? { toolChoice } : undefined;
+    },
+    stopWhen: isStepCount(2),
+  });
+
+  try {
+    const answer = await result.text;
+    const steps = await result.steps;
+    const content = steps.flatMap((step) => step.content);
+    const toolResult = steps.flatMap((step) => step.toolResults)[0];
+
+    assert.equal(
+      answer,
+      "Order 123 is already shipped. No update was necessary.",
+    );
+    assert.equal(
+      content.some((part) => part.type === "tool-approval-request"),
+      false,
+    );
+    assert.equal(toolResult?.toolName, "update_record");
+    assert.equal(
+      (toolResult?.output as { changed: boolean }).changed,
+      false,
+    );
+    assert.match(
+      (toolResult?.output as { message: string }).message,
+      /Order 123 is already shipped/,
+    );
+    const noOpResult = [{
+      toolCallId: toolResult?.toolCallId ?? "noop-update-call",
+      toolName: "update_record",
+      output: toolResult?.output,
+    }];
+    assert.deepEqual(getNoOpUpdateCompletion({
+      results: noOpResult,
+      modelText: "",
+      finishReason: "stop",
+    }), {
+      answer: "Order 123 is already shipped. No update was necessary.",
+      text: "Order 123 is already shipped. No update was necessary.",
+    });
+    assert.deepEqual(getNoOpUpdateCompletion({
+      results: noOpResult,
+      modelText: "I checked order 123.",
+      finishReason: "tool-calls",
+    }), {
+      answer: "Order 123 is already shipped. No update was necessary.",
+      text: "I checked order 123.\n\nOrder 123 is already shipped. No update was necessary.",
+    });
+
+    const toolPart: UIMessage["parts"][number] = {
+      type: "tool-update_record",
+      toolCallId: "noop-update-call",
+      state: "output-available",
+      input: { record_id: "123", patch: { status: "shipped" } },
+      output: toolResult?.output,
+    };
+    const messages: UIMessage[] = [
+      {
+        id: "noop-user",
+        role: "user",
+        parts: [{ type: "text", text: question }],
+      },
+      {
+        id: "noop-assistant",
+        role: "assistant",
+        parts: [toolPart, { type: "text", text: answer }],
+      },
+    ];
+    let persistedParameters: unknown[] | undefined;
+    mock.method(
+      getDatabasePool(),
+      "query",
+      async (_query: string, parameters?: unknown[]) => {
+        persistedParameters = parameters;
+        return { rows: [], rowCount: 1 } as never;
+      },
+    );
+    await finishChatRun({
+      chatId: "00000000-0000-4000-8000-000000000001",
+      userId: "user-1",
+      messages,
+      stepCount: 2,
+      runTokenCount: 120,
+    });
+
+    assert.equal(persistedParameters?.[5], "ready");
+    assert.deepEqual(JSON.parse(String(persistedParameters?.[2])), []);
+    assert.match(String(persistedParameters?.[1]), /No update was necessary/);
+    assert.equal(getRecord("123").ok, true);
+    const record = getRecord("123");
+    if (record.ok) assert.equal(record.record.status, "shipped");
+  } finally {
+    updateRecord("123", {
+      status: before.record.status,
+      opened: before.record.opened,
+    });
+  }
+});
+
+test("a stale no-op approval cannot resume when a normal message follows", () => {
+  const before = getRecord("123");
+  assert.equal(before.ok, true);
+  if (!before.ok) return;
+
+  try {
+    updateRecord("123", { status: "shipped" });
+    const session = pendingUpdateSession();
+    session.status = "awaiting_approval";
+
+    const normalMessage: UIMessage = {
+      id: "normal-follow-up",
+      role: "user",
+      parts: [{ type: "text", text: "What is the order status?" }],
+    };
+    const transition = prepareSessionTransition(
+      session,
+      { type: "message", message: normalMessage },
+      validateChatToolInput,
+    );
+
+    assert.equal(transition.messages.at(-1)?.id, "normal-follow-up");
+    const lastAssistant = [...transition.messages]
+      .reverse()
+      .find((message) => message.role === "assistant");
+    assert.ok(lastAssistant);
+    assert.deepEqual(
+      getApprovalResponsesForResume([lastAssistant]),
+      [],
+    );
+    const stalePart = transition.messages[0]?.parts[0];
+    if (stalePart && stalePart.type === "tool-update_record") {
+      assert.notEqual(stalePart.state, "approval-requested");
+      assert.notEqual(stalePart.state, "approval-responded");
+    }
+  } finally {
+    updateRecord("123", {
+      status: before.record.status,
+      opened: before.record.opened,
+    });
+  }
 });
 
 test("an update proposal does not mutate the fixture before approval", () => {
@@ -257,6 +539,207 @@ test("rejecting an update is persisted as a declined approval and leaves the fix
   const record = getRecord("123");
   assert.equal(record.ok, true);
   if (record.ok) assert.equal(record.record.status, "delivered");
+});
+
+test("rejected approval resolves to a persisted denial and non-empty assistant response", async () => {
+  const transition = prepareSessionTransition(
+    pendingUpdateSession(),
+    { type: "approval", approvalResponses: approval(false) },
+    validateChatToolInput,
+  );
+  const result = await resolveApprovalResume({
+    messages: transition.messages,
+    tools: createChatTools("00000000-0000-4000-8000-000000000001"),
+    modelMessages: [{ role: "user", content: "Update demo order 123." }],
+    requestId: "request-approval-rejected",
+    chatId: "00000000-0000-4000-8000-000000000001",
+  });
+
+  const resolvedPart = result.messages[0].parts[0];
+  assert.equal(resolvedPart.type, "tool-update_record");
+  if (resolvedPart.type !== "tool-update_record") return;
+  assert.equal(resolvedPart.state, "output-denied");
+  assert.equal(resolvedPart.approval.approved, false);
+  assert.match(result.answer, /rejected/);
+  assert.match(result.answer, /not performed/);
+  assert.ok(result.answer.trim().length > 0);
+
+  const record = getRecord("123");
+  assert.equal(record.ok, true);
+  if (record.ok) assert.equal(record.record.status, "delivered");
+
+  const finalMessages: UIMessage[] = [
+    ...result.messages,
+    {
+      id: "approval-rejected-final",
+      role: "assistant",
+      parts: [{ type: "text", text: result.answer }],
+    },
+  ];
+  let persistedParameters: unknown[] | undefined;
+  mock.method(
+    getDatabasePool(),
+    "query",
+    async (_query: string, parameters?: unknown[]) => {
+    persistedParameters = parameters;
+    return { rows: [], rowCount: 1 } as never;
+    },
+  );
+  await finishChatRun({
+    chatId: "00000000-0000-4000-8000-000000000001",
+    userId: "user-1",
+    messages: finalMessages,
+    stepCount: 2,
+    runTokenCount: 120,
+  });
+
+  assert.equal(persistedParameters?.[5], "ready");
+  const persistedMessages = JSON.parse(String(persistedParameters?.[1])) as UIMessage[];
+  assert.equal(persistedMessages[0].parts[0].type, "tool-update_record");
+  assert.equal(
+    (persistedMessages[0].parts[0] as { state: string }).state,
+    "output-denied",
+  );
+  assert.match(
+    JSON.stringify(persistedMessages.at(-1)?.parts),
+    /rejected/,
+  );
+});
+
+test("approved update executes once and confirms the actual tool result", async () => {
+  const transition = prepareSessionTransition(
+    pendingUpdateSession(),
+    { type: "approval", approvalResponses: approval(true) },
+    validateChatToolInput,
+  );
+  const originalTools = createChatTools(
+    "00000000-0000-4000-8000-000000000001",
+  );
+  const originalExecute = originalTools.update_record.execute;
+  assert.ok(originalExecute);
+  let executionCount = 0;
+  const tools: typeof originalTools = {
+    ...originalTools,
+    update_record: {
+      ...originalTools.update_record,
+      execute: (input, options) => {
+        executionCount += 1;
+        return originalExecute(input, options);
+      },
+    },
+  };
+
+  const before = getRecord("123");
+  assert.equal(before.ok, true);
+  if (!before.ok) return;
+
+  try {
+    const result = await resolveApprovalResume({
+      messages: transition.messages,
+      tools,
+      modelMessages: [{ role: "user", content: "Update demo order 123." }],
+      requestId: "request-approval-approved",
+      chatId: "00000000-0000-4000-8000-000000000001",
+    });
+
+    assert.equal(executionCount, 1);
+    const record = getRecord("123");
+    assert.equal(record.ok, true);
+    if (record.ok) assert.equal(record.record.status, "shipped");
+    assert.match(result.answer, /Order 123 now has status shipped/);
+
+    const resolvedPart = result.messages[0].parts[0];
+    assert.equal(resolvedPart.type, "tool-update_record");
+    if (resolvedPart.type === "tool-update_record") {
+      assert.equal(resolvedPart.state, "output-available");
+      assert.deepEqual(
+        (resolvedPart.output as { record: { status: string } }).record.status,
+        "shipped",
+      );
+    }
+  } finally {
+    if (before.ok) {
+      updateRecord("123", {
+        status: before.record.status,
+        opened: before.record.opened,
+      });
+    }
+  }
+});
+
+test("an approved tool exception is surfaced without leaking its raw error", async () => {
+  const transition = prepareSessionTransition(
+    pendingUpdateSession(),
+    { type: "approval", approvalResponses: approval(true) },
+    validateChatToolInput,
+  );
+  const originalTools = createChatTools(
+    "00000000-0000-4000-8000-000000000001",
+  );
+  const tools: typeof originalTools = {
+    ...originalTools,
+    update_record: {
+      ...originalTools.update_record,
+      execute: () => {
+        throw new Error("internal database stack detail");
+      },
+    },
+  };
+
+  const result = await resolveApprovalResume({
+    messages: transition.messages,
+    tools,
+    modelMessages: [{ role: "user", content: "Update demo order 123." }],
+    requestId: "request-approval-failure",
+    chatId: "00000000-0000-4000-8000-000000000001",
+  });
+
+  assert.equal(result.calls[0].outcome, "error");
+  assert.match(result.answer, /could not be completed/);
+  assert.doesNotMatch(result.answer, /internal database stack detail/);
+  const resolvedPart = result.messages[0].parts[0];
+  assert.equal(resolvedPart.type, "tool-update_record");
+  if (resolvedPart.type === "tool-update_record") {
+    assert.equal(resolvedPart.state, "output-error");
+    assert.doesNotMatch(resolvedPart.errorText, /internal database stack detail/);
+  }
+});
+
+test("approval transport derives decisions from message state and submits once", () => {
+  const approvalMessage: UIMessage[] = [{
+    id: "assistant-approval",
+    role: "assistant",
+    parts: [{
+      type: "tool-update_record",
+      toolCallId: "update-call",
+      state: "approval-responded",
+      input: { record_id: "123", patch: { status: "shipped" } },
+      approval: {
+        id: "update-approval",
+        approved: false,
+        reason: "User declined.",
+      },
+    }],
+  }];
+  const approvalResponses = getApprovalResponsesForResume(approvalMessage);
+  assert.deepEqual(approvalResponses, [{
+    id: "update-approval",
+    approved: false,
+    reason: "User declined.",
+    input: { record_id: "123", patch: { status: "shipped" } },
+  }]);
+
+  const submittedIds = new Set<string>();
+  assert.equal(claimApprovalDecision(submittedIds, "update-approval"), true);
+  assert.equal(claimApprovalDecision(submittedIds, "update-approval"), false);
+  assert.deepEqual(
+    getApprovalResponsesForResume(approvalMessage, submittedIds),
+    [],
+  );
+
+  const gate = { armed: true };
+  assert.equal(shouldSubmitApprovalResumeOnce(gate, approvalMessage), true);
+  assert.equal(shouldSubmitApprovalResumeOnce(gate, approvalMessage), false);
 });
 
 test("edited approval arguments are revalidated before the approved action resumes", () => {
@@ -315,6 +798,82 @@ test("approval pause preserves run counters and a repeated resume is rejected", 
       ),
     /not waiting for tool approval/,
   );
+});
+
+test("a replayed approval resume is rejected by the locked session transition", async () => {
+  const session = pendingUpdateSession();
+  const chatId = "00000000-0000-4000-8000-000000000001";
+  let storedRow = {
+    chat_id: chatId,
+    messages: session.messages,
+    pending_tool_calls: session.pendingToolCalls,
+    step_count: session.stepCount,
+    run_token_count: session.runTokenCount,
+    status: session.status,
+    user_id: "user-1",
+  };
+  const fakeClient = {
+    async query(sql: string, parameters?: unknown[]) {
+      if (sql.includes("SELECT chat_id")) {
+        return { rows: [storedRow], rowCount: 1 };
+      }
+      if (sql.includes("UPDATE chat_agent_sessions")) {
+        storedRow = {
+          ...storedRow,
+          messages: JSON.parse(String(parameters?.[1])) as UIMessage[],
+          pending_tool_calls: [],
+          step_count: Number(parameters?.[2]),
+          run_token_count: Number(parameters?.[3]),
+          status: "running",
+        };
+        return { rows: [], rowCount: 1 };
+      }
+      return { rows: [], rowCount: 1 };
+    },
+    release() {},
+  };
+  mock.method(getDatabasePool(), "connect", async () => fakeClient as never);
+
+  const tools = createChatTools(chatId);
+  const originalRecord = getRecord("123");
+  assert.equal(originalRecord.ok, true);
+  if (!originalRecord.ok) return;
+
+  try {
+    const firstResume = await beginChatRun(
+      chatId,
+      "user-1",
+      { type: "approval", approvalResponses: approval(true) },
+      validateChatToolInput,
+      (transition) => transition,
+    );
+    const result = await resolveApprovalResume({
+      messages: firstResume.messages,
+      tools,
+      modelMessages: [{ role: "user", content: "Update demo order 123." }],
+      requestId: "request-approval-replay",
+      chatId,
+    });
+
+    assert.equal(result.calls.length, 1);
+    assert.equal(result.calls[0].outcome, "available");
+    await assert.rejects(
+      beginChatRun(
+        chatId,
+        "user-1",
+        { type: "approval", approvalResponses: approval(true) },
+        validateChatToolInput,
+        (transition) => transition,
+      ),
+      /not waiting for tool approval/,
+    );
+    assert.equal(storedRow.status, "running");
+  } finally {
+    updateRecord("123", {
+      status: originalRecord.record.status,
+      opened: originalRecord.record.opened,
+    });
+  }
 });
 
 test("clearing a chat deletes only the owner-scoped idle session", async () => {

@@ -27,8 +27,10 @@ import {
   CHAT_TOOL_INSTRUCTIONS,
   CHAT_TOOL_SCHEMAS,
   createChatTools,
+  getRequiredInitialToolChoice,
   validateChatToolInput,
 } from "@/lib/chat-tools";
+import { resolveApprovalResume } from "@/lib/chat-approval-resume";
 import {
   beginChatRun,
   ChatSessionRunningError,
@@ -60,6 +62,7 @@ import {
 import {
   formatReadOnlyToolResultFallback,
   getGeneralAnswerFallback,
+  getNoOpUpdateCompletion,
   getToolResultFallbackForCompletion,
   type ToolResultForFallback,
 } from "@/lib/chat-response";
@@ -84,6 +87,7 @@ import type { RetrievalTrace } from "@/lib/rag/retrieval-trace";
 import {
   classifyQuestionIntent,
   cleanQuestionForRetrieval,
+  shouldRetrieveDocuments,
 } from "@/lib/rag/experimental";
 
 export const maxDuration = 30; // Max execution time for serverless deployment
@@ -399,7 +403,7 @@ export async function POST(req: Request) {
   // retrieval; retrieval failure must not silently convert them to general mode.
   let documentMode =
     transitionRequest.type === "message" &&
-    questionIntent.intent !== "general";
+    shouldRetrieveDocuments(questionIntent.intent);
   const requestId = randomUUID();
   const startedAt = Date.now();
   const requestedAt = new Date(startedAt).toISOString();
@@ -693,6 +697,107 @@ export async function POST(req: Request) {
   const tools = documentMode
     ? undefined
     : createChatTools(chatId, requestId, { userId });
+
+  if (transitionRequest.type === "approval") {
+    try {
+      if (!tools) {
+        throw new Error("Tools are unavailable while resuming approval.");
+      }
+
+      const approvalResult = await resolveApprovalResume({
+        messages: trustedMessages,
+        tools,
+        modelMessages: trustedModelMessages,
+        abortSignal: req.signal,
+        requestId,
+        chatId,
+      });
+      const assistantMessageId = randomUUID();
+      const finalMessages: UIMessage[] = [
+        ...approvalResult.messages,
+        {
+          id: assistantMessageId,
+          role: "assistant",
+          parts: [{ type: "text", text: approvalResult.answer }],
+        },
+      ];
+
+      await finishChatRun({
+        chatId,
+        userId,
+        messages: finalMessages,
+        stepCount: runState.stepCount,
+        runTokenCount: runState.runTokenCount,
+      });
+      await saveMessageToDatabase({
+        chatId,
+        role: "assistant",
+        content: approvalResult.answer,
+        status: "completed",
+      });
+      logStructuredEvent("chat.approval.resume.completed", {
+        requestId,
+        chatId,
+        resolvedCallCount: approvalResult.calls.length,
+        deniedCallCount: approvalResult.calls.filter(
+          (call) => call.outcome === "denied",
+        ).length,
+        failedCallCount: approvalResult.calls.filter(
+          (call) => call.outcome === "error",
+        ).length,
+      });
+
+      const approvalStream = createUIMessageStream({
+        originalMessages: trustedMessages,
+        execute: async ({ writer }) => {
+          for (const call of approvalResult.calls) {
+            if (call.outcome === "denied") {
+              writer.write({
+                type: "tool-output-denied",
+                toolCallId: call.toolCallId,
+              });
+            } else if (call.outcome === "available") {
+              writer.write({
+                type: "tool-output-available",
+                toolCallId: call.toolCallId,
+                output: call.output,
+              });
+            } else {
+              writer.write({
+                type: "tool-output-error",
+                toolCallId: call.toolCallId,
+                errorText: call.errorText,
+              });
+            }
+          }
+
+          writer.write({ type: "text-start", id: assistantMessageId });
+          writer.write({
+            type: "text-delta",
+            id: assistantMessageId,
+            delta: approvalResult.answer,
+          });
+          writer.write({ type: "text-end", id: assistantMessageId });
+        },
+      });
+
+      return createUIMessageStreamResponse({ stream: approvalStream });
+    } catch (error) {
+      logStructuredEvent("chat.approval.resume.failed", {
+        requestId,
+        chatId,
+        errorType: error instanceof Error ? error.name : typeof error,
+      });
+      return Response.json(
+        {
+          error:
+            "Unable to complete the approval decision. Refresh the conversation and check its saved status before retrying.",
+        },
+        { status: 500 },
+      );
+    }
+  }
+
   let usedDocumentSearchSources = false;
   let completedSteps = runState.stepCount;
 
@@ -756,18 +861,21 @@ export async function POST(req: Request) {
       let latestStepEstimatedInputTokens = estimatedInputTokens;
       let toolResultFallbackLogged = false;
       const successfulToolResults = new Map<string, ToolResultForFallback>();
+      const writeGeneralResponse = (message: string) => {
+        const responseId = randomUUID();
+        writer.write({ type: "text-start", id: responseId });
+        writer.write({
+          type: "text-delta",
+          id: responseId,
+          delta: message,
+        });
+        writer.write({ type: "text-end", id: responseId });
+        partialResponse += message;
+      };
       const writeGeneralFailureResponse = (message: string) => {
         if (generalFailureResponseWritten) return;
         generalFailureResponseWritten = true;
-        const errorId = randomUUID();
-        writer.write({ type: "text-start", id: errorId });
-        writer.write({
-          type: "text-delta",
-          id: errorId,
-          delta: message,
-        });
-        writer.write({ type: "text-end", id: errorId });
-        partialResponse += message;
+        writeGeneralResponse(message);
       };
       const logToolResultFallbackUsed = (
         fallback: string,
@@ -876,7 +984,23 @@ export async function POST(req: Request) {
           if (!selection.messages) {
             throw new InputTokenBudgetExceededError(selection.estimate);
           }
-          return { messages: selection.messages };
+          const requiredToolChoice = getRequiredInitialToolChoice(
+            latestQuestion,
+            questionIntent.intent === "tool",
+            stepNumber,
+          );
+          if (requiredToolChoice) {
+            logStructuredEvent("chat.tool_choice.required", {
+              requestId,
+              chatId,
+              toolName: requiredToolChoice.toolName,
+              step: stepNumber + 1,
+            });
+          }
+          return {
+            messages: selection.messages,
+            ...(requiredToolChoice ? { toolChoice: requiredToolChoice } : {}),
+          };
         },
         getStepDiagnostics: () => ({
           agentStepNumber: latestAgentStepNumber,
@@ -1034,17 +1158,68 @@ export async function POST(req: Request) {
           }
           if (runNotice) appendRunNotice(runNotice);
           if (!documentMode) {
+            const pendingApprovalToolNames = steps.flatMap((step) => {
+              const toolNames: string[] = [];
+              for (const part of step.content) {
+                if (
+                  part.type === "tool-approval-request" &&
+                  part.isAutomatic !== true
+                ) {
+                  toolNames.push(part.toolCall.toolName);
+                }
+              }
+              return toolNames;
+            });
+            if (pendingApprovalToolNames.length > 0) {
+              sendFinalMetrics(
+                "completed",
+                usage.inputTokens,
+                usage.outputTokens,
+              );
+              logStructuredEvent("chat.approval.requested", {
+                requestId,
+                chatId,
+                toolNames: pendingApprovalToolNames,
+              });
+              return;
+            }
+
             const modelResponseText = text.trim() || generalModelText.trim();
-            const toolResultFallback = getToolResultFallbackForCompletion({
+            const noOpCompletion = getNoOpUpdateCompletion({
               results: [...successfulToolResults.values()],
               modelText: modelResponseText,
               finishReason,
             });
-            const modelProducedFinalAnswer = Boolean(modelResponseText) &&
-              toolResultFallback === null;
+            if (noOpCompletion !== null) {
+              logStructuredEvent("chat.update.noop.completed", {
+                requestId,
+                chatId,
+                toolNames: ["update_record"],
+                approvalRequested: false,
+                approvalResumeEntered: false,
+                status: "completed",
+                latencyMs: Date.now() - startedAt,
+              });
+            }
+            if (noOpCompletion !== null) {
+              writeGeneralResponse(
+                modelResponseText
+                  ? `\n\n${noOpCompletion.answer}`
+                  : noOpCompletion.answer,
+              );
+            }
+            const completionText = noOpCompletion?.text ?? modelResponseText;
+            const toolResultFallback = getToolResultFallbackForCompletion({
+              results: [...successfulToolResults.values()],
+              modelText: completionText,
+              finishReason,
+            });
+            const modelProducedFinalAnswer =
+              (Boolean(modelResponseText) && toolResultFallback === null) ||
+              (noOpCompletion !== null && !generalModelFailed);
             generalModelFinalAnswer = modelProducedFinalAnswer;
             if (!partialResponse.trim() && modelProducedFinalAnswer) {
-              partialResponse = modelResponseText;
+              partialResponse = completionText;
             }
             if (generalModelFailed || !modelProducedFinalAnswer) {
               const serviceError =
@@ -1068,7 +1243,7 @@ export async function POST(req: Request) {
               await saveMessageToDatabase({
                 chatId,
                 role: "assistant",
-                content: `${partialResponse}${runNotice}`,
+                content: `${completionText}${runNotice}`,
                 status: "failed",
               });
               if (transitionRequest.type === "message") {
@@ -1094,7 +1269,7 @@ export async function POST(req: Request) {
               await saveMessageToDatabase({
                 chatId,
                 role: "assistant",
-                content: `${text}${runNotice}`,
+                content: `${partialResponse}${runNotice}`,
                 status: runStopReason ? "failed" : "completed",
               });
               if (transitionRequest.type === "message") {

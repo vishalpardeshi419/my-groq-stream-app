@@ -92,6 +92,41 @@ export function formatReadOnlyToolResultFallback(
   ].join("\n");
 }
 
+export function getNoOpUpdateCompletion({
+  results,
+  modelText,
+  finishReason,
+}: {
+  results: ToolResultForFallback[];
+  modelText: string;
+  finishReason: string;
+}) {
+  const answers = results.flatMap((result) => {
+    if (result.toolName !== "update_record") return [];
+    const output = getToolResultValue(result.output);
+    if (
+      !isRecord(output) ||
+      output.ok !== true ||
+      output.changed !== false ||
+      typeof output.message !== "string" ||
+      !output.message.trim()
+    ) {
+      return [];
+    }
+    return [output.message];
+  });
+
+  if (answers.length === 0) return null;
+  const answer = answers.join("\n");
+  const existingText = modelText.trim();
+  if (existingText && finishReason === "stop") return null;
+
+  return {
+    answer,
+    text: existingText ? `${existingText}\n\n${answer}` : answer,
+  };
+}
+
 export function getToolResultFallbackForCompletion({
   results,
   modelText,

@@ -43,7 +43,7 @@ export function isDocumentRelevant(similarity: number) {
  * Determines the answer path based on user intent and retrieval coverage.
  *
  * Routing rules:
- * - If the intent is "general", always use the general LLM path.
+ * - If the intent is "general" or "tool", use the non-RAG assistant path.
  * - Otherwise, any sub-query that passes the relevance threshold uses documents.
  * - If the intent is "document" or "ambiguous" and no sub-query passes,
  *   return "not-in-document" (explicit abstention). Retrieval failure must
@@ -56,7 +56,7 @@ export function determineAnswerPath(
   intent: QuestionIntent,
   generalModeEnabled: boolean,
 ): "document" | "general" | "not-in-document" {
-  if (intent === "general") return "general";
+  if (intent === "general" || intent === "tool") return "general";
   if (coveredSubQueryCount > 0) return "document";
   if (intent === "ambiguous" && generalModeEnabled) return "general";
   return "not-in-document";

@@ -10,7 +10,7 @@
     "db:migrate": "tsx scripts/migrate.ts",
     "rag:eval": "tsx scripts/evaluate-rag.ts",
     "rag:reembed": "tsx scripts/reembed-rag-documents.ts",
-    "test": "tsx --test tests/auth-password.test.ts tests/agent-tools.test.ts tests/agent-tool-executor.test.ts tests/agent-chaos.test.ts tests/agent-workflow.test.ts tests/llm-resilience.test.ts tests/token-preflight.test.ts tests/weather.test.ts tests/rag-ingestion.test.ts tests/rag-evaluation.test.ts tests/rag-experimental.test.ts tests/rag-question-understanding.test.ts tests/runtime-log-groups.test.ts",
+    "test": "tsx --test tests/auth-password.test.ts tests/agent-tools.test.ts tests/agent-tool-executor.test.ts tests/agent-chaos.test.ts tests/agent-workflow.test.ts tests/agent-loop.test.ts tests/agent-approval-execution.test.ts tests/agent-approval-route.test.ts tests/agent-approval-transport.test.ts tests/llm-resilience.test.ts tests/token-preflight.test.ts tests/weather.test.ts tests/rag-ingestion.test.ts tests/rag-evaluation.test.ts tests/rag-experimental.test.ts tests/rag-question-understanding.test.ts tests/runtime-log-groups.test.ts",
     "test:day19": "tsx --test experiments/langgraph/evaluation.test.ts"
   },
   "dependencies": {
