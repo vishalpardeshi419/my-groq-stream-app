@@ -3,6 +3,7 @@ import { createOpenAI } from "@ai-sdk/openai";
 import { streamText, wrapLanguageModel } from "ai";
 import type { LanguageModelMiddleware } from "ai";
 import { randomUUID } from "node:crypto";
+import { getChatTestOverrides } from "@/lib/chat-test-context";
 import {
   storeRuntimeLog,
   type RuntimeLogEntry,
@@ -557,7 +558,7 @@ export function streamLlm({
   const startedAt = Date.now();
   let activeProvider = "groq";
   let activeModel = MODEL_ID;
-  const model = createResilientModel({
+  const model = getChatTestOverrides()?.model ?? createResilientModel({
     requestId,
     chatId,
     providerRetryBudgetMs:

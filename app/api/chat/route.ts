@@ -12,6 +12,7 @@ import {
 } from "ai";
 import { countTokens } from "gpt-tokenizer/model/gpt-oss-120b";
 import { z } from "zod";
+import { DatabaseError } from "pg";
 import { auth } from "@/lib/auth";
 import {
   getProviderErrorDetails,
@@ -26,8 +27,12 @@ import {
 import {
   CHAT_TOOL_INSTRUCTIONS,
   CHAT_TOOL_SCHEMAS,
+  buildMixedDocumentWeatherInstructions,
+  buildMixedDocumentWeatherTaskMessage,
   createChatTools,
+  getMissingDemoOrderUpdateId,
   getRequiredInitialToolChoice,
+  getRequiredMixedDocumentWeatherToolChoice,
   validateChatToolInput,
 } from "@/lib/chat-tools";
 import { resolveApprovalResume } from "@/lib/chat-approval-resume";
@@ -38,9 +43,10 @@ import {
   DuplicateChatRequestError,
   finishChatRun,
   getChatSession,
-  prepareSessionTransition,
+  prepareSessionTransitionWithStore,
   type SessionTransitionRequest,
 } from "@/lib/chat-session-store";
+import type { OrderApprovalSnapshot } from "@/lib/order-store";
 import {
   getRunTokenTotal,
   isRunTokenBudgetExceeded,
@@ -60,8 +66,8 @@ import {
   SYSTEM_PROMPTS,
 } from "@/lib/prompts";
 import {
-  formatReadOnlyToolResultFallback,
   getGeneralAnswerFallback,
+  getSearchDocsCitations,
   getNoOpUpdateCompletion,
   getToolResultFallbackForCompletion,
   type ToolResultForFallback,
@@ -69,6 +75,7 @@ import {
 import {
   buildUnverifiedDocumentAnswer,
   buildDocumentAnswerPrompt,
+  DOCUMENT_NOT_COVERED_ANSWER,
   DOCUMENT_ANSWER_FAILURE_MESSAGE,
   DOCUMENT_ANSWER_TIMEOUT_MESSAGE,
   getCitedDocumentAnswer,
@@ -78,19 +85,28 @@ import {
   type AnswerCitation,
 } from "@/lib/rag/answer";
 import { retrieveGroundedQuestionWithTrace } from "@/lib/rag/grounded-retrieval";
+import { getChatTestOverrides } from "@/lib/chat-test-context";
 import {
   determineAnswerPath,
   DOCUMENT_RELEVANCE_THRESHOLD,
+  shouldVerifyDocumentCitations,
   shouldUseGeneralFallback,
 } from "@/lib/rag/grounding";
 import type { RetrievalTrace } from "@/lib/rag/retrieval-trace";
 import {
   classifyQuestionIntent,
   cleanQuestionForRetrieval,
+  getMixedDocumentWeatherQuestion,
   shouldRetrieveDocuments,
 } from "@/lib/rag/experimental";
 
 export const maxDuration = 30; // Max execution time for serverless deployment
+
+function isDatabaseFailure(error: unknown) {
+  return error instanceof DatabaseError ||
+    (error instanceof Error && "code" in error &&
+      typeof error.code === "string" && error.code.startsWith("ECONN"));
+}
 
 const MAX_CONTEXT_TOKENS = 131_072;
 const MAX_CORRECTION_MESSAGE_CHARACTERS = 1_000;
@@ -394,6 +410,10 @@ export async function POST(req: Request) {
           .trim()
       : "";
   const generalMode = parsedBody.data.generalMode === true;
+  const mixedDocumentWeatherQuestion =
+    transitionRequest.type === "message"
+      ? getMixedDocumentWeatherQuestion(latestQuestion)
+      : null;
   const questionIntent =
     transitionRequest.type === "message"
       ? classifyQuestionIntent(latestQuestion)
@@ -403,7 +423,8 @@ export async function POST(req: Request) {
   // retrieval; retrieval failure must not silently convert them to general mode.
   let documentMode =
     transitionRequest.type === "message" &&
-    shouldRetrieveDocuments(questionIntent.intent);
+    shouldRetrieveDocuments(questionIntent.intent) &&
+    mixedDocumentWeatherQuestion === null;
   const requestId = randomUUID();
   const startedAt = Date.now();
   const requestedAt = new Date(startedAt).toISOString();
@@ -416,25 +437,50 @@ export async function POST(req: Request) {
       intent: questionIntent.intent,
       reason: questionIntent.reason,
       generalFallbackEnabled: generalMode,
-      selectedMode: questionIntent.intent,
+      selectedMode: mixedDocumentWeatherQuestion
+        ? "mixed-document-weather"
+        : questionIntent.intent,
       routingRule:
-        questionIntent.intent === "document"
+        mixedDocumentWeatherQuestion
+          ? "mixed-document-weather-tool-orchestration"
+          : questionIntent.intent === "document"
           ? "document-intent-use-rag"
           : questionIntent.intent === "general"
             ? "general-intent-skip-rag"
             : "ambiguous-intent-prefer-document-retrieval",
     });
+    if (mixedDocumentWeatherQuestion) {
+      logStructuredEvent("chat.question.routing", {
+        requestId,
+        chatId,
+        originalQuestion: latestQuestion,
+        cleanedQuestion: cleanedLatestQuestion,
+        intent: questionIntent.intent,
+        selectedMode: "mixed-document-weather",
+        reason: "document-search-and-weather-tool-required",
+        documentQuestion: mixedDocumentWeatherQuestion.documentQuestion,
+        weatherLocation: mixedDocumentWeatherQuestion.weatherLocation,
+      });
+    }
   }
 
   let session;
   try {
     session = await getChatSession(chatId, userId);
-    prepareSessionTransition(
+    await prepareSessionTransitionWithStore(
       session,
       transitionRequest,
       validateChatToolInput,
     );
   } catch (error) {
+    if (isDatabaseFailure(error)) {
+      logStructuredEvent("chat.session.persistence.error", {
+        chatId,
+        operation: "preflight",
+        errorType: error instanceof Error ? error.name : typeof error,
+      });
+      return Response.json({ error: "The saved chat session is not available." }, { status: 500 });
+    }
     return Response.json(
       {
         error:
@@ -449,9 +495,7 @@ export async function POST(req: Request) {
   let documentSystemPrompt: string | null = null;
   let documentSources: AnswerCitation[] = [];
   let documentRetrievalTrace: RetrievalTrace | undefined;
-  let documentChunks: Awaited<
-    ReturnType<typeof retrieveGroundedQuestionWithTrace>
-  >["chunks"] = [];
+  let documentChunks: Awaited<ReturnType<typeof import("@/lib/chat-tools").searchDocs>>["results"] = [];
   let documentCoverage: {
     coveredSubQueries: string[];
     uncoveredSubQueries: string[];
@@ -491,16 +535,42 @@ export async function POST(req: Request) {
       }
 
       try {
-        const retrieval = await retrieveGroundedQuestionWithTrace({
+        const captured: {
+          retrieval?: Awaited<ReturnType<typeof retrieveGroundedQuestionWithTrace>>;
+        } = {};
+        const documentTool = createChatTools(chatId, requestId, {
           userId,
-          query: parsedQuestion.data,
-          topK: 5,
-          requestId,
-          chatId,
-          intent: questionIntent.intent,
-          signal: req.signal,
+          documentSearchMaxResults: 5,
+          documentSearchTimeoutMs: null,
+          maxToolOutputTokens: null,
+          searchDocuments: async (input) => {
+            const retrieval = await retrieveGroundedQuestionWithTrace({
+              ...input,
+              intent: questionIntent.intent,
+            });
+            captured.retrieval = retrieval;
+            return { chunks: retrieval.chunks };
+          },
+        }).search_docs;
+        const toolInput = { query: parsedQuestion.data, top_k: 5 };
+        if (!documentTool.execute) throw new Error("Document search tool is unavailable.");
+        const toolOutput = await documentTool.execute(toolInput, {
+          toolCallId: randomUUID(),
+          messages: [],
+          abortSignal: req.signal,
+          context: {},
         });
-        documentChunks = retrieval.chunks;
+        getChatTestOverrides()?.onDocumentToolResult?.({
+          tool: "search_docs",
+          input: toolInput,
+          output: toolOutput,
+        });
+        if (!("ok" in toolOutput) || toolOutput.ok !== true || !("results" in toolOutput) ||
+            !Array.isArray(toolOutput.results) || !captured.retrieval) {
+          throw new Error("Document search tool failed.");
+        }
+        const retrieval = captured.retrieval;
+        documentChunks = toolOutput.results;
         documentCoverage = {
           coveredSubQueries: retrieval.coveredSubQueries,
           uncoveredSubQueries: retrieval.uncoveredSubQueries,
@@ -531,11 +601,13 @@ export async function POST(req: Request) {
                 : "no-sub-query-passed-threshold-not-in-document",
           coverageThreshold: DOCUMENT_RELEVANCE_THRESHOLD,
         });
-        documentAbstain = answerPath === "not-in-document";
+        documentAbstain =
+          answerPath === "not-in-document" ||
+          !shouldVerifyDocumentCitations(retrieval.coveredSubQueries.length);
         if (answerPath === "general") {
           documentMode = false;
         } else if (answerPath === "document") {
-          const answerPrompt = retrieval.answerPrompt;
+          const answerPrompt = buildDocumentAnswerPrompt(documentChunks, documentCoverage);
           documentSystemPrompt = answerPrompt.system;
           documentSources = answerPrompt.sources;
         }
@@ -571,9 +643,11 @@ export async function POST(req: Request) {
   const documentQuestionText = latestQuestion;
   const modelSystemPrompt =
     documentSystemPrompt ??
-    (generalMode || questionIntent.intent === "general"
-      ? GENERAL_MODE_SYSTEM_PROMPT
-      : CHAT_SYSTEM_PROMPT);
+    (mixedDocumentWeatherQuestion
+      ? `${CHAT_SYSTEM_PROMPT}\n\n${buildMixedDocumentWeatherInstructions()}`
+      : generalMode || questionIntent.intent === "general"
+        ? GENERAL_MODE_SYSTEM_PROMPT
+        : CHAT_SYSTEM_PROMPT);
   const modelToolSchemas = documentMode ? [] : CHAT_TOOL_SCHEMAS;
 
   let runState;
@@ -587,6 +661,15 @@ export async function POST(req: Request) {
         const modelMessages: ModelMessage[] = documentMode
           ? [{ role: "user", content: documentQuestionText }]
           : await convertToModelMessages(transition.messages);
+        if (mixedDocumentWeatherQuestion) {
+          modelMessages.push({
+            role: "user",
+            content: buildMixedDocumentWeatherTaskMessage(
+              mixedDocumentWeatherQuestion.documentQuestion,
+              mixedDocumentWeatherQuestion.weatherLocation,
+            ),
+          });
+        }
         const selection = selectRecentContextWithinBudget({
           messages: modelMessages,
           systemPrompt: modelSystemPrompt,
@@ -608,6 +691,43 @@ export async function POST(req: Request) {
           compactedToolResultCount: selection.compactedToolResultCount,
         };
       },
+      transitionRequest.type === "approval"
+        ? async (transition, validation, client) => {
+            const approvedOrderUpdates = new Map(
+              (transition.pendingToolCalls ?? [])
+                .filter((call) => call.toolName === "update_record" && call.orderSnapshot)
+                .map((call) => [call.toolCallId, {
+                  approvalId: call.approvalId,
+                  snapshot: call.orderSnapshot!,
+                }] as const),
+            );
+            const approvalTools = createChatTools(chatId, requestId, {
+              userId,
+              approvedOrderUpdates,
+              approvalTransaction: client,
+            });
+            const approval = await resolveApprovalResume({
+              messages: transition.messages,
+              tools: approvalTools,
+              modelMessages: validation.messages,
+              requestId,
+              chatId,
+              abortOnExecutionError: true,
+            });
+            const assistantMessageId = randomUUID();
+            return {
+              result: { ...approval, assistantMessageId },
+              messages: [
+                ...approval.messages,
+                {
+                  id: assistantMessageId,
+                  role: "assistant",
+                  parts: [{ type: "text", text: approval.answer }],
+                },
+              ],
+            };
+          }
+        : undefined,
     );
   } catch (error) {
     if (error instanceof InputTokenBudgetExceededError) {
@@ -656,6 +776,14 @@ export async function POST(req: Request) {
         { status: 409 },
       );
     }
+    if (isDatabaseFailure(error)) {
+      logStructuredEvent("chat.session.persistence.error", {
+        chatId,
+        operation: "begin",
+        errorType: error instanceof Error ? error.name : typeof error,
+      });
+      return Response.json({ error: "Unable to start the chat session." }, { status: 500 });
+    }
 
     logStructuredEvent("chat.session.persistence.error", {
       chatId,
@@ -694,41 +822,19 @@ export async function POST(req: Request) {
       maxInputTokens: MAX_INPUT_TOKENS,
     });
   }
+  const orderSnapshots = new Map<string, OrderApprovalSnapshot>();
   const tools = documentMode
     ? undefined
-    : createChatTools(chatId, requestId, { userId });
+    : createChatTools(chatId, requestId, {
+        userId,
+        onOrderApproval: (toolCallId, snapshot) => orderSnapshots.set(toolCallId, snapshot),
+      });
 
   if (transitionRequest.type === "approval") {
     try {
-      if (!tools) {
-        throw new Error("Tools are unavailable while resuming approval.");
-      }
-
-      const approvalResult = await resolveApprovalResume({
-        messages: trustedMessages,
-        tools,
-        modelMessages: trustedModelMessages,
-        abortSignal: req.signal,
-        requestId,
-        chatId,
-      });
-      const assistantMessageId = randomUUID();
-      const finalMessages: UIMessage[] = [
-        ...approvalResult.messages,
-        {
-          id: assistantMessageId,
-          role: "assistant",
-          parts: [{ type: "text", text: approvalResult.answer }],
-        },
-      ];
-
-      await finishChatRun({
-        chatId,
-        userId,
-        messages: finalMessages,
-        stepCount: runState.stepCount,
-        runTokenCount: runState.runTokenCount,
-      });
+      const approvalResult = runState.approvalResult;
+      if (!approvalResult) throw new Error("The approval result is missing.");
+      const assistantMessageId = approvalResult.assistantMessageId;
       await saveMessageToDatabase({
         chatId,
         role: "assistant",
@@ -861,6 +967,16 @@ export async function POST(req: Request) {
       let latestStepEstimatedInputTokens = estimatedInputTokens;
       let toolResultFallbackLogged = false;
       const successfulToolResults = new Map<string, ToolResultForFallback>();
+      let documentSearchStatus: "pending" | "success" | "empty" | "failed" =
+        "pending";
+      let weatherStatus: "pending" | "success" | "failed" = "pending";
+      let mixedDocumentCitations: ReturnType<typeof getSearchDocsCitations> = [];
+      let mixedAnswerSource:
+        | {
+            mode: "document" | "not-in-document" | "error";
+            label: string;
+          }
+        | undefined;
       const writeGeneralResponse = (message: string) => {
         const responseId = randomUUID();
         writer.write({ type: "text-start", id: responseId });
@@ -942,6 +1058,78 @@ export async function POST(req: Request) {
         });
       };
 
+      const missingOrderId = await getMissingDemoOrderUpdateId(
+        latestQuestion,
+        questionIntent.intent === "tool",
+      );
+      if (missingOrderId) {
+        const answer = `Order ${missingOrderId} was not found.`;
+        const assistantMessageId = randomUUID();
+        const source = {
+          mode: "general" as const,
+          label:
+            "No document source used; this answer may use general knowledge or verified tools.",
+        };
+        writer.write({ type: "text-start", id: assistantMessageId });
+        writer.write({
+          type: "text-delta",
+          id: assistantMessageId,
+          delta: answer,
+        });
+        writer.write({ type: "text-end", id: assistantMessageId });
+        partialResponse += answer;
+        writer.write({
+          type: "data-answer-source",
+          data: source,
+        });
+        sendFinalMetrics("completed");
+        await finishChatRun({
+          chatId,
+          userId,
+          messages: [
+            ...trustedMessages,
+            {
+              id: assistantMessageId,
+              role: "assistant",
+              parts: [
+                { type: "text", text: answer },
+                { type: "data-answer-source", data: source },
+              ],
+            },
+          ],
+          stepCount: completedSteps,
+          runTokenCount: completedRunTokens,
+          orderSnapshots,
+        });
+        await saveMessageToDatabase({
+          chatId,
+          role: "assistant",
+          content: answer,
+          status: "completed",
+        });
+        logStructuredEvent("chat.update.missing_record.completed", {
+          requestId,
+          chatId,
+          recordId: missingOrderId,
+          approvalRequested: false,
+          approvalResumeEntered: false,
+        });
+        logStructuredEvent("chat.question.completed", {
+          requestId,
+          chatId,
+          originalQuestion: latestQuestion,
+          cleanedQuestion: cleanedLatestQuestion,
+          intent: questionIntent.intent,
+          selectedMode: "tool",
+          answerModelCalled: false,
+          citationCount: 0,
+          status: "completed",
+          latencyMs: Date.now() - startedAt,
+        });
+        clearWallClockTimer();
+        return;
+      }
+
       const result = documentAbstain ? null : streamLlm({
         requestId,
         chatId,
@@ -989,17 +1177,21 @@ export async function POST(req: Request) {
             questionIntent.intent === "tool",
             stepNumber,
           );
-          if (requiredToolChoice) {
+          const mixedToolChoice = mixedDocumentWeatherQuestion
+            ? getRequiredMixedDocumentWeatherToolChoice(stepNumber)
+            : undefined;
+          const selectedToolChoice = mixedToolChoice ?? requiredToolChoice;
+          if (selectedToolChoice) {
             logStructuredEvent("chat.tool_choice.required", {
               requestId,
               chatId,
-              toolName: requiredToolChoice.toolName,
+              toolName: selectedToolChoice.toolName,
               step: stepNumber + 1,
             });
           }
           return {
             messages: selection.messages,
-            ...(requiredToolChoice ? { toolChoice: requiredToolChoice } : {}),
+            ...(selectedToolChoice ? { toolChoice: selectedToolChoice } : {}),
           };
         },
         getStepDiagnostics: () => ({
@@ -1110,6 +1302,33 @@ export async function POST(req: Request) {
               output: chunk.output,
             });
             if (
+              mixedDocumentWeatherQuestion &&
+              chunk.toolName === "search_docs" &&
+              chunk.output !== null &&
+              typeof chunk.output === "object" &&
+              "ok" in chunk.output
+            ) {
+              const output = chunk.output as {
+                ok: boolean;
+                results?: unknown[];
+              };
+              documentSearchStatus =
+                output.ok && Array.isArray(output.results)
+                  ? output.results.length > 0
+                    ? "success"
+                    : "empty"
+                  : "failed";
+            } else if (
+              mixedDocumentWeatherQuestion &&
+              chunk.toolName === "get_weather" &&
+              chunk.output !== null &&
+              typeof chunk.output === "object" &&
+              "ok" in chunk.output
+            ) {
+              weatherStatus =
+                (chunk.output as { ok: boolean }).ok ? "success" : "failed";
+            }
+            if (
               chunk.toolName === "search_docs" &&
               chunk.output !== null &&
               typeof chunk.output === "object" &&
@@ -1125,6 +1344,15 @@ export async function POST(req: Request) {
               )
             ) {
               usedDocumentSearchSources = true;
+            }
+          } else if (
+            mixedDocumentWeatherQuestion &&
+            chunk.type === "tool-error"
+          ) {
+            if (chunk.toolName === "search_docs") {
+              documentSearchStatus = "failed";
+            } else if (chunk.toolName === "get_weather") {
+              weatherStatus = "failed";
             }
           }
         },
@@ -1149,6 +1377,48 @@ export async function POST(req: Request) {
                 : runStopReason === "tool-correction-limit"
                   ? "\n\nI could not produce a valid tool call after two corrections. Please rephrase the request."
                   : "";
+          if (mixedDocumentWeatherQuestion) {
+            mixedDocumentCitations = getSearchDocsCitations(
+              [...successfulToolResults.values()],
+              text,
+            );
+            mixedAnswerSource = {
+              mode:
+                documentSearchStatus === "success"
+                  ? "document"
+                  : documentSearchStatus === "failed"
+                    ? "error"
+                    : "not-in-document",
+              label:
+                documentSearchStatus === "success"
+                  ? "Document citations are listed below; weather uses the live weather tool."
+                  : documentSearchStatus === "failed"
+                    ? "Document search failed; weather was handled independently."
+                    : "No matching document passages were found; weather was handled independently.",
+            };
+            writer.write({
+              type: "data-answer-source",
+              data: mixedAnswerSource,
+            });
+            if (mixedDocumentCitations.length > 0) {
+              writer.write({
+                type: "data-document-citations",
+                data: mixedDocumentCitations,
+              });
+            }
+            logStructuredEvent("chat.mixed_intent.completed", {
+              requestId,
+              chatId,
+              documentSearchStatus,
+              documentCitationCount: mixedDocumentCitations.length,
+              weatherStatus,
+              status:
+                documentSearchStatus === "success" &&
+                weatherStatus === "success"
+                  ? "completed"
+                  : "partial",
+            });
+          }
           if (documentMode) {
             const mapped = mapAnswerCitations(text, documentSources);
             documentAnswer = mapped.answer;
@@ -1253,9 +1523,11 @@ export async function POST(req: Request) {
                   originalQuestion: latestQuestion,
                   cleanedQuestion: cleanedLatestQuestion,
                   intent: questionIntent.intent,
-                  selectedMode: "general",
+                  selectedMode: mixedDocumentWeatherQuestion
+                    ? "mixed-document-weather"
+                    : "general",
                   answerModelCalled: generalModelCalled,
-                  citationCount: 0,
+                  citationCount: mixedDocumentCitations.length,
                   status: "failed",
                   latencyMs: Date.now() - startedAt,
                 });
@@ -1279,9 +1551,11 @@ export async function POST(req: Request) {
                   originalQuestion: latestQuestion,
                   cleanedQuestion: cleanedLatestQuestion,
                   intent: questionIntent.intent,
-                  selectedMode: "general",
+                  selectedMode: mixedDocumentWeatherQuestion
+                    ? "mixed-document-weather"
+                    : "general",
                   answerModelCalled: generalModelCalled,
-                  citationCount: 0,
+                  citationCount: mixedDocumentCitations.length,
                   status: runStopReason ? "failed" : "completed",
                   latencyMs: Date.now() - startedAt,
                 });
@@ -1367,9 +1641,11 @@ export async function POST(req: Request) {
             if (!generalModelFinalAnswer) generalModelFailed = true;
             const toolResultFallback = generalModelFinalAnswer
               ? null
-              : formatReadOnlyToolResultFallback([
-                  ...successfulToolResults.values(),
-                ]);
+              : getToolResultFallbackForCompletion({
+                  results: [...successfulToolResults.values()],
+                  modelText: "",
+                  finishReason: "error",
+                });
             const serviceError =
               generalModelFinalAnswer
                 ? undefined
@@ -1423,7 +1699,16 @@ export async function POST(req: Request) {
         writer.write({ type: "text-start", id: assistantMessageId });
         try {
           if (documentAbstain) {
-            documentAnswer = NO_DOCUMENT_ANSWER;
+            documentAnswer = DOCUMENT_NOT_COVERED_ANSWER;
+            logStructuredEvent("chat.rag.answer.not_covered", {
+              requestId,
+              chatId,
+              originalQuestion: latestQuestion,
+              reason: "no-sub-query-passed-threshold",
+              coveredSubQueryCount: documentCoverage.coveredSubQueries.length,
+              coverageThreshold: DOCUMENT_RELEVANCE_THRESHOLD,
+              answerModelCalled: false,
+            });
             documentRetrievalTrace = documentRetrievalTrace
               ? { ...documentRetrievalTrace, answerModelCalled: false }
               : undefined;
@@ -1484,15 +1769,23 @@ export async function POST(req: Request) {
                 "unverified";
 
               if (
-                mapped.citations.length === 0 ||
-                !mapped.answer.trim() ||
-                mapped.answer.trim() === NO_DOCUMENT_ANSWER ||
-                hasUncitedFactualStatements(mapped.answer)
+                shouldVerifyDocumentCitations(
+                  documentCoverage.coveredSubQueries.length,
+                ) &&
+                (
+                  mapped.citations.length === 0 ||
+                  !mapped.answer.trim() ||
+                  mapped.answer.trim() === NO_DOCUMENT_ANSWER ||
+                  hasUncitedFactualStatements(mapped.answer)
+                )
               ) {
                 logStructuredEvent("chat.rag.answer.citation_retry", {
                   requestId,
                   chatId,
-                  reason: "document-answer-had-no-valid-citations",
+                  reason: mapped.citations.length > 0 &&
+                    hasUncitedFactualStatements(mapped.answer)
+                    ? "document-answer-had-uncited-statements"
+                    : "document-answer-had-no-valid-citations",
                   timeoutMs: DOCUMENT_CITATION_RETRY_TIMEOUT_MS,
                   maxOutputTokens: DOCUMENT_CITATION_RETRY_MAX_OUTPUT_TOKENS,
                 });
@@ -1595,6 +1888,9 @@ export async function POST(req: Request) {
                         ? "rate-limit"
                         : retryError
                         ? "provider-failure"
+                        : retryMapped.citations.length > 0 &&
+                            hasUncitedFactualStatements(retryMapped.answer)
+                          ? "uncited-statements"
                         : "no-valid-citations",
                     errorType:
                       retryError instanceof Error
@@ -1611,7 +1907,8 @@ export async function POST(req: Request) {
                 mapped = { answer: "", citations: [] };
               }
               documentCitations = mapped.citations;
-              if (documentCitations.length > 0 && mapped.answer.trim()) {
+              if (documentCitations.length > 0 && mapped.answer.trim() &&
+                  !hasUncitedFactualStatements(mapped.answer)) {
                 documentAnswer = mapped.answer;
               } else {
                 documentCitations = [];
@@ -1961,9 +2258,11 @@ export async function POST(req: Request) {
               !documentMode &&
               (generalFailureResponseWritten ||
                 generalModelFinalAnswer ||
-                formatReadOnlyToolResultFallback([
-                  ...successfulToolResults.values(),
-                ]) !== null)
+              getToolResultFallbackForCompletion({
+                results: [...successfulToolResults.values()],
+                modelText: "",
+                finishReason: "error",
+              }) !== null)
             ) {
               return "";
             }
@@ -1977,7 +2276,11 @@ export async function POST(req: Request) {
           async onEnd({ messages: completedMessages }) {
             try {
               let checkpointMessages = completedMessages;
-              if (generalMetadataParts.length > 0) {
+              if (
+                generalMetadataParts.length > 0 ||
+                mixedAnswerSource ||
+                mixedDocumentCitations.length > 0
+              ) {
                 checkpointMessages = completedMessages.map((message, index) => {
                   if (
                     index !== completedMessages.length - 1 ||
@@ -1990,6 +2293,26 @@ export async function POST(req: Request) {
                     if (!parts.some((part) => part.type === metadataPart.type)) {
                       parts.push(metadataPart);
                     }
+                  }
+                  if (
+                    mixedAnswerSource &&
+                    !parts.some((part) => part.type === "data-answer-source")
+                  ) {
+                    parts.push({
+                      type: "data-answer-source",
+                      data: mixedAnswerSource,
+                    });
+                  }
+                  if (
+                    mixedDocumentCitations.length > 0 &&
+                    !parts.some(
+                      (part) => part.type === "data-document-citations",
+                    )
+                  ) {
+                    parts.push({
+                      type: "data-document-citations",
+                      data: mixedDocumentCitations,
+                    });
                   }
                   return {
                     ...message,
@@ -2017,6 +2340,7 @@ export async function POST(req: Request) {
                 messages: finalMessages,
                 stepCount: completedSteps,
                 runTokenCount: completedRunTokens,
+                orderSnapshots,
               });
             } catch (error) {
               logStructuredEvent("chat.session.persistence.error", {

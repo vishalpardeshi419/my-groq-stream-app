@@ -2,17 +2,28 @@ import assert from "node:assert/strict";
 import test, { mock } from "node:test";
 import { isStepCount, streamText, type UIMessage } from "ai";
 import { MockLanguageModelV4, simulateReadableStream } from "ai/test";
+import type { PoolClient } from "pg";
 import { getDatabasePool } from "../lib/database";
 import { createAgentToolExecutor } from "../lib/agent-tool-executor";
 import {
   getRecord,
   isRecordUpdateNoop,
-  listRecords,
   updateRecord,
+  installOrderFixture,
+  fixtureStore,
+  snapshot,
+} from "./support/order-fixture";
+import {
+  getOrderDetails as readOrderDetails,
+  getRecord as readRecord,
+  listRecords as readRecords,
 } from "../lib/agent-tools";
 import {
   CHAT_TOOL_INPUT_SCHEMAS,
+  buildMixedDocumentWeatherInstructions,
+  buildMixedDocumentWeatherTaskMessage,
   createChatTools,
+  getRequiredMixedDocumentWeatherToolChoice,
   getRequiredInitialToolChoice,
   searchDocs,
   validateChatToolInput,
@@ -33,13 +44,22 @@ import {
   deleteChatSession,
   finishChatRun,
   prepareSessionTransition,
+  prepareSessionTransitionWithStore,
   type ApprovalResponse,
 } from "../lib/chat-session-store";
-import { getNoOpUpdateCompletion } from "../lib/chat-response";
+import {
+  getNoOpUpdateCompletion,
+  getSearchDocsCitations,
+} from "../lib/chat-response";
+import type { ChatDocumentSearch } from "../lib/chat-tools";
 import {
   MAX_TOOL_STEPS,
   isRunTokenBudgetExceeded,
 } from "../lib/chat-tool-config";
+
+type WeatherLookup = typeof import("../lib/weather").fetchCurrentWeather;
+
+installOrderFixture();
 
 const demoChunk = {
   chunk_id: "chunk-123",
@@ -100,6 +120,67 @@ function textStep(text: string) {
   };
 }
 
+async function runMixedDocumentWeatherFlow(input: {
+  searchDocuments: ChatDocumentSearch;
+  weatherLookup: WeatherLookup;
+  finalAnswer: string;
+}) {
+  const documentQuestion = "What does the document say about closures?";
+  const weatherLocation = "Pune";
+  const model = new MockLanguageModelV4({
+    doStream: [
+      toolCallStep("search_docs", "mixed-search-call", {
+        query: documentQuestion,
+        top_k: 3,
+      }),
+      toolCallStep("get_weather", "mixed-weather-call", {
+        location: weatherLocation,
+        units: "metric",
+      }),
+      textStep(input.finalAnswer),
+    ],
+  });
+  const result = streamText({
+    model,
+    system: buildMixedDocumentWeatherInstructions(),
+    messages: [
+      {
+        role: "user",
+        content:
+          "What does the document say about closures, and what's the weather in Pune?",
+      },
+      {
+        role: "user",
+        content: buildMixedDocumentWeatherTaskMessage(
+          documentQuestion,
+          weatherLocation,
+        ),
+      },
+    ],
+    tools: createChatTools(
+      "00000000-0000-4000-8000-000000000001",
+      "mixed-request",
+      {
+        userId: "user-1",
+        searchDocuments: input.searchDocuments,
+        weatherLookup: input.weatherLookup,
+      },
+    ),
+    prepareStep: ({ stepNumber }) => {
+      const toolChoice =
+        getRequiredMixedDocumentWeatherToolChoice(stepNumber);
+      return toolChoice ? { toolChoice } : undefined;
+    },
+    stopWhen: isStepCount(3),
+  });
+
+  return {
+    answer: await result.text,
+    steps: await result.steps,
+    model,
+  };
+}
+
 function pendingUpdateSession() {
   const pendingPart: UIMessage["parts"][number] = {
     type: "tool-update_record",
@@ -116,6 +197,7 @@ function pendingUpdateSession() {
         toolCallId: "update-call",
         toolName: "update_record",
         input: { record_id: "123", patch: { status: "shipped" } },
+        orderSnapshot: snapshot(),
       },
     ],
     stepCount: 2,
@@ -204,25 +286,150 @@ test("a document retrieval failure is not converted into an empty success", asyn
   );
 });
 
-test("get_record and list_records read only the existing demo fixture", () => {
-  const record = getRecord("123");
+test("mixed document and weather request executes both tools and gives the model both results", async () => {
+  mock.method(console, "info", () => {});
+  const searchQueries: string[] = [];
+  const weatherLocations: string[] = [];
+  const weatherResult = {
+    ok: true as const,
+    location: "Pune, IN",
+    temperature: 31.4,
+    temperatureUnit: "C" as const,
+    description: "clear sky",
+    humidityPercent: 42,
+    windSpeed: 2.5,
+    windSpeedUnit: "m/s" as const,
+  };
+  const { answer, steps, model } = await runMixedDocumentWeatherFlow({
+    searchDocuments: async (input) => {
+      searchQueries.push(input.query);
+      return { chunks: [demoChunk] };
+    },
+    weatherLookup: async ({ location }) => {
+      weatherLocations.push(location);
+      return weatherResult;
+    },
+    finalAnswer:
+      "The document says closures retain lexical access [chunk-123].\n\nPune is 31.4°C with clear sky.",
+  });
+  const toolResults = steps.flatMap((step) => step.toolResults);
+  const trace = steps.flatMap((step) => [
+    ...step.toolCalls.map((call) => `call:${call.toolName}`),
+    ...step.toolResults.map((result) => `result:${result.toolName}`),
+  ]);
+  const citations = getSearchDocsCitations(
+    toolResults.map((result) => ({
+      toolCallId: result.toolCallId,
+      toolName: result.toolName,
+      output: result.output,
+    })),
+    answer,
+  );
+
+  assert.deepEqual(searchQueries, [
+    "What does the document say about closures?",
+  ]);
+  assert.deepEqual(weatherLocations, ["Pune"]);
+  assert.deepEqual(trace, [
+    "call:search_docs",
+    "result:search_docs",
+    "call:get_weather",
+    "result:get_weather",
+  ]);
+  assert.equal(steps.length, 3);
+  assert.match(JSON.stringify(model.doStreamCalls[2]), /lexical environment/);
+  assert.match(JSON.stringify(model.doStreamCalls[2]), /clear sky/);
+  assert.deepEqual(citations, [{
+    id: "chunk-123",
+    chunkId: "chunk-123",
+    sourceFile: "javascript-basics.pdf",
+    pageNumber: 4,
+    sectionTitle: "Closures",
+  }]);
+});
+
+test("a failed weather lookup does not discard successful document search results", async () => {
+  mock.method(console, "info", () => {});
+  const { answer, steps, model } = await runMixedDocumentWeatherFlow({
+    searchDocuments: async () => ({ chunks: [demoChunk] }),
+    weatherLookup: async () => ({
+      ok: false,
+      code: "location-not-found",
+      error: "Location not found.",
+      retryable: false,
+    }),
+    finalAnswer:
+      "The document says closures retain lexical access [chunk-123]. Weather lookup failed: Location not found.",
+  });
+  const results = steps.flatMap((step) => step.toolResults);
+  const documentResult = results.find(
+    (result) => result.toolName === "search_docs",
+  );
+  const weatherResult = results.find(
+    (result) => result.toolName === "get_weather",
+  );
+
+  assert.match(answer, /\[chunk-123\]/);
+  assert.match(answer, /Location not found/);
+  assert.ok(documentResult);
+  assert.equal((documentResult?.output as { ok: boolean }).ok, true);
+  assert.ok(weatherResult);
+  assert.equal((weatherResult?.output as { ok: boolean }).ok, false);
+  assert.match(JSON.stringify(model.doStreamCalls[2]), /Location not found/);
+});
+
+test("both mixed-request tool failures remain explicit and do not fabricate results", async () => {
+  mock.method(console, "info", () => {});
+  const { answer, steps, model } = await runMixedDocumentWeatherFlow({
+    searchDocuments: async () => {
+      throw new Error("Document index unavailable.");
+    },
+    weatherLookup: async () => ({
+      ok: false,
+      code: "not-configured",
+      error: "Weather lookup is not configured.",
+      retryable: false,
+    }),
+    finalAnswer:
+      "I couldn't search the document or retrieve current weather.",
+  });
+  const results = steps.flatMap((step) => step.toolResults);
+  const documentResult = results.find(
+    (result) => result.toolName === "search_docs",
+  );
+  const weatherResult = results.find(
+    (result) => result.toolName === "get_weather",
+  );
+
+  assert.match(answer, /couldn't search the document/);
+  assert.ok(documentResult);
+  assert.equal((documentResult?.output as { ok: boolean }).ok, false);
+  assert.ok(weatherResult);
+  assert.equal((weatherResult?.output as { ok: boolean }).ok, false);
+  const finalModelCall = JSON.stringify(model.doStreamCalls[2]);
+  assert.match(finalModelCall, /Document search failed/);
+  assert.match(finalModelCall, /Weather lookup is not configured/);
+});
+
+test("get_record and list_records read only the existing demo fixture", async () => {
+  const record = await readRecord("123", fixtureStore);
   assert.equal(record.ok, true);
   if (!record.ok) return;
   assert.equal(record.record.recordId, "123");
   assert.equal(record.record.amount, 5_000);
 
-  const records = listRecords("delivered");
+  const records = await readRecords("delivered", fixtureStore);
   assert.equal(records.ok, true);
   assert.equal(records.count, 1);
   assert.equal(records.records[0].recordId, "123");
 });
 
-test("missing records return a structured failure without fabricating data", () => {
-  assert.deepEqual(getRecord("404"), {
+test("missing records return a structured failure without fabricating data", async () => {
+  assert.deepEqual(await readRecord("404", fixtureStore), {
     ok: false,
     error: "Order 404 was not found.",
   });
-  assert.equal(listRecords("cancelled").count, 0);
+  assert.equal((await readRecords("cancelled", fixtureStore)).count, 0);
 });
 
 test("read-only tools execute automatically while writes and external actions require approval", () => {
@@ -270,6 +477,34 @@ test("updateRecord reports identical patches as no-ops and changes real patches"
     assert.equal(isRecordUpdateNoop("123", {
       opened: !before.record.opened,
     }), true);
+  } finally {
+    updateRecord("123", {
+      status: before.record.status,
+      opened: before.record.opened,
+    });
+  }
+});
+
+test("get_order_details, get_record, list_records, and update_record share the same fixture", async () => {
+  const before = getRecord("123");
+  assert.equal(before.ok, true);
+  if (!before.ok) return;
+
+  try {
+    const updated = updateRecord("123", { status: "shipped" });
+    assert.equal(updated.ok, true);
+    if (!updated.ok) return;
+    assert.equal(updated.changed, true);
+
+    const orderDetails = await readOrderDetails("123", fixtureStore);
+    const record = await readRecord("123", fixtureStore);
+    const listed = await readRecords("shipped", fixtureStore);
+
+    assert.equal(orderDetails.ok, true);
+    if (orderDetails.ok) assert.equal(orderDetails.order.status, "shipped");
+    assert.equal(record.ok, true);
+    if (record.ok) assert.equal(record.record.status, "shipped");
+    assert.equal(listed.records.some(({ recordId }) => recordId === "123"), true);
   } finally {
     updateRecord("123", {
       status: before.record.status,
@@ -334,6 +569,52 @@ test("an explicit supported order update produces the approval tool card", async
   const record = getRecord("123");
   assert.equal(record.ok, true);
   if (record.ok) assert.equal(record.record.status, "delivered");
+});
+
+test("a missing order update returns not-found without creating an approval request", async () => {
+  const question = "Update demo order 999 to shipped.";
+  const model = new MockLanguageModelV4({
+    doStream: [
+      toolCallStep("update_record", "missing-order-call", {
+        record_id: "999",
+        patch: { status: "shipped" },
+      }),
+      textStep("The requested demo order was not found."),
+    ],
+  });
+  const result = streamText({
+    model,
+    messages: [{ role: "user", content: question }],
+    tools: createChatTools("00000000-0000-4000-8000-000000000001"),
+    prepareStep: ({ stepNumber }) => {
+      const toolChoice = getRequiredInitialToolChoice(
+        question,
+        true,
+        stepNumber,
+      );
+      return toolChoice ? { toolChoice } : undefined;
+    },
+    stopWhen: isStepCount(2),
+  });
+
+  const answer = await result.text;
+  const steps = await result.steps;
+  const toolResult = steps.flatMap((step) => step.toolResults)[0];
+  const content = steps.flatMap((step) => step.content);
+
+  assert.equal(answer, "The requested demo order was not found.");
+  assert.equal(toolResult?.toolName, "update_record");
+  assert.deepEqual(toolResult?.output, {
+    ok: false,
+    error: "Record 999 was not found.",
+    retryable: false,
+    code: "tool-error",
+  });
+  assert.equal(
+    content.some((part) => part.type === "tool-approval-request"),
+    false,
+  );
+  assert.equal(getRecord("999").ok, false);
 });
 
 test("an update to the current order status skips approval and persists a clear response", async () => {
@@ -466,7 +747,7 @@ test("an update to the current order status skips approval and persists a clear 
   }
 });
 
-test("a stale no-op approval cannot resume when a normal message follows", () => {
+test("a stale no-op approval cannot resume when a normal message follows", async () => {
   const before = getRecord("123");
   assert.equal(before.ok, true);
   if (!before.ok) return;
@@ -481,7 +762,7 @@ test("a stale no-op approval cannot resume when a normal message follows", () =>
       role: "user",
       parts: [{ type: "text", text: "What is the order status?" }],
     };
-    const transition = prepareSessionTransition(
+    const transition = await prepareSessionTransitionWithStore(
       session,
       { type: "message", message: normalMessage },
       validateChatToolInput,
@@ -507,6 +788,49 @@ test("a stale no-op approval cannot resume when a normal message follows", () =>
       opened: before.record.opened,
     });
   }
+});
+
+test("a stale approval for a missing record cannot block a new request", async () => {
+  const session = pendingUpdateSession();
+  const missingInput = {
+    record_id: "999",
+    patch: { status: "shipped" as const },
+  };
+  const pendingMessage = session.messages[0];
+  assert.ok(pendingMessage);
+  const pendingPart = pendingMessage.parts[0];
+  assert.ok(pendingPart && pendingPart.type === "tool-update_record");
+
+  session.messages[0] = {
+    ...pendingMessage,
+    parts: [{ ...pendingPart, input: missingInput }],
+  };
+  session.pendingToolCalls[0] = {
+    ...session.pendingToolCalls[0],
+    input: missingInput,
+  };
+
+  const normalMessage: UIMessage = {
+    id: "new-request-after-missing-order",
+    role: "user",
+    parts: [{ type: "text", text: "What orders are available?" }],
+  };
+  const transition = await prepareSessionTransitionWithStore(
+    session,
+    { type: "message", message: normalMessage },
+    validateChatToolInput,
+  );
+  const sanitizedPart = transition.messages[0]?.parts[0];
+
+  assert.equal(transition.messages.at(-1)?.id, normalMessage.id);
+  assert.ok(sanitizedPart && sanitizedPart.type === "tool-update_record");
+  assert.equal(sanitizedPart.state, "output-available");
+  assert.deepEqual(sanitizedPart.output, {
+    ok: false,
+    error: "Record 999 was not found.",
+  });
+  assert.deepEqual(getApprovalResponsesForResume([transition.messages[0]]), []);
+  assert.equal(getRecord("999").ok, false);
 });
 
 test("an update proposal does not mutate the fixture before approval", () => {
@@ -614,6 +938,14 @@ test("approved update executes once and confirms the actual tool result", async 
   );
   const originalTools = createChatTools(
     "00000000-0000-4000-8000-000000000001",
+    undefined,
+    {
+      approvedOrderUpdates: new Map([["update-call", {
+        approvalId: "update-approval",
+        snapshot: transition.pendingToolCalls![0].orderSnapshot!,
+      }]]),
+      approvalTransaction: {} as PoolClient,
+    },
   );
   const originalExecute = originalTools.update_record.execute;
   assert.ok(originalExecute);

@@ -8,9 +8,13 @@
     "start": "next start",
     "lint": "eslint",
     "db:migrate": "tsx scripts/migrate.ts",
+    "db:seed-orders": "tsx scripts/seed-orders.ts",
+    "test:orders-db": "tsx --test tests/orders-db.test.ts",
+    "test:chat-orders-db": "tsx --test tests/chat-orders-db.test.ts",
+    "eval:agent": "tsx eval/run-agent-evaluation.ts",
     "rag:eval": "tsx scripts/evaluate-rag.ts",
     "rag:reembed": "tsx scripts/reembed-rag-documents.ts",
-    "test": "tsx --test tests/auth-password.test.ts tests/agent-tools.test.ts tests/agent-tool-executor.test.ts tests/agent-chaos.test.ts tests/agent-workflow.test.ts tests/agent-loop.test.ts tests/agent-approval-execution.test.ts tests/agent-approval-route.test.ts tests/agent-approval-transport.test.ts tests/llm-resilience.test.ts tests/token-preflight.test.ts tests/weather.test.ts tests/rag-ingestion.test.ts tests/rag-evaluation.test.ts tests/rag-experimental.test.ts tests/rag-question-understanding.test.ts tests/runtime-log-groups.test.ts",
+    "test": "tsx --test tests/auth-password.test.ts tests/agent-tools.test.ts tests/agent-tool-executor.test.ts tests/agent-chaos.test.ts tests/agent-workflow.test.ts tests/agent-loop.test.ts tests/agent-approval-execution.test.ts tests/agent-approval-route.test.ts tests/approval-snapshot.test.ts tests/agent-approval-transport.test.ts tests/llm-resilience.test.ts tests/token-preflight.test.ts tests/weather.test.ts tests/rag-ingestion.test.ts tests/rag-evaluation.test.ts tests/rag-answer-coverage.test.ts tests/rag-experimental.test.ts tests/rag-question-understanding.test.ts tests/runtime-log-groups.test.ts tests/agent-evaluation.test.ts",
     "test:day19": "tsx --test experiments/langgraph/evaluation.test.ts"
   },
   "dependencies": {

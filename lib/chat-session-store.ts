@@ -1,14 +1,17 @@
 import { isDeepStrictEqual } from "node:util";
 import type { UIMessage } from "ai";
-import { type QueryResultRow } from "pg";
+import { type PoolClient, type QueryResultRow } from "pg";
 import { getDatabasePool } from "@/lib/database";
-import { isRecordUpdateNoop, updateRecord } from "@/lib/agent-tools";
+import { getChatTestOverrides } from "@/lib/chat-test-context";
+import { withOrderDatabase } from "@/lib/agent-tools";
+import { createOrderStore, type DemoOrderUpdate, type OrderApprovalSnapshot } from "@/lib/order-store";
 
 export type PendingToolCall = {
   approvalId: string;
   toolCallId: string;
   toolName: string;
   input: unknown;
+  orderSnapshot?: OrderApprovalSnapshot;
 };
 
 export type ChatSession = {
@@ -34,6 +37,7 @@ type SessionTransition = {
   messages: UIMessage[];
   stepCount: number;
   runTokenCount: number;
+  pendingToolCalls?: PendingToolCall[];
 };
 
 export type ApprovalResponse = {
@@ -67,7 +71,10 @@ export class ChatSessionRunningError extends Error {
   }
 }
 
-function getPendingToolCalls(messages: UIMessage[]): PendingToolCall[] {
+function getPendingToolCalls(
+  messages: UIMessage[],
+  orderSnapshots: ReadonlyMap<string, OrderApprovalSnapshot>,
+): PendingToolCall[] {
   const pending: PendingToolCall[] = [];
 
   for (const message of messages) {
@@ -81,11 +88,17 @@ function getPendingToolCalls(messages: UIMessage[]): PendingToolCall[] {
         "approval" in part &&
         part.approval
       ) {
+        const toolName = part.type.slice("tool-".length);
+        const orderSnapshot = orderSnapshots.get(part.toolCallId);
+        if (toolName === "update_record" && !orderSnapshot) {
+          throw new Error("The order approval snapshot is missing.");
+        }
         pending.push({
           approvalId: part.approval.id,
           toolCallId: part.toolCallId,
-          toolName: part.type.slice("tool-".length),
+          toolName,
           input: part.input,
+          ...(orderSnapshot ? { orderSnapshot } : {}),
         });
       }
     }
@@ -139,6 +152,7 @@ function expectUserMessage(message: UIMessage) {
 function prepareMessageTransition(
   session: Pick<ChatSession, "messages" | "pendingToolCalls" | "stepCount" | "runTokenCount" | "status"> | null,
   message: UIMessage,
+  staleNonActionableCalls: Array<{ call: PendingToolCall; output: unknown }>,
 ): SessionTransition {
   expectUserMessage(message);
 
@@ -164,42 +178,15 @@ function prepareMessageTransition(
       "pendingToolCalls" in session
         ? session.pendingToolCalls
         : [];
-    const staleNoOpCalls = pendingToolCalls.filter((pendingToolCall) => {
-      if (pendingToolCall.toolName !== "update_record") return false;
-      if (!pendingToolCall.input || typeof pendingToolCall.input !== "object") {
-        return false;
-      }
-      const input = pendingToolCall.input as {
-        record_id?: unknown;
-        patch?: unknown;
-      };
-      if (
-        typeof input.record_id !== "string" ||
-        !input.patch ||
-        typeof input.patch !== "object"
-      ) {
-        return false;
-      }
-      return isRecordUpdateNoop(
-        input.record_id,
-        input.patch as Parameters<typeof isRecordUpdateNoop>[1],
-      );
-    });
-
     if (
       pendingToolCalls.length === 0 ||
-      staleNoOpCalls.length !== pendingToolCalls.length
+      staleNonActionableCalls.length !== pendingToolCalls.length
     ) {
       throw new Error("This chat session is not ready for a new message.");
     }
 
     const sanitizedMessages = structuredClone(session.messages);
-    for (const staleCall of staleNoOpCalls) {
-      const input = staleCall.input as {
-        record_id: string;
-        patch: Parameters<typeof isRecordUpdateNoop>[1];
-      };
-      const output = updateRecord(input.record_id, input.patch);
+    for (const { call: staleCall, output } of staleNonActionableCalls) {
       for (const savedMessage of sanitizedMessages) {
         if (savedMessage.role !== "assistant") continue;
         for (let partIndex = 0; partIndex < savedMessage.parts.length; partIndex += 1) {
@@ -286,6 +273,16 @@ function prepareApprovalTransition(
       pendingToolCall.toolName,
       response.input === undefined ? pendingToolCall.input : response.input,
     );
+    if (pendingToolCall.toolName === "update_record" && response.approved) {
+      const snapshot = pendingToolCall.orderSnapshot;
+      if (!snapshot || typeof snapshot.orderId !== "string" ||
+          !Number.isSafeInteger(snapshot.version) || snapshot.version < 0 ||
+          typeof snapshot.expiresAt !== "string" || !Number.isFinite(Date.parse(snapshot.expiresAt)) ||
+          !validatedInput || typeof validatedInput !== "object" ||
+          !("record_id" in validatedInput) || validatedInput.record_id !== snapshot.orderId) {
+        throw new Error("This order approval is no longer valid. Reject it and request a new approval.");
+      }
+    }
     const expectedPart = {
       ...storedPart.part,
       input: validatedInput,
@@ -305,6 +302,7 @@ function prepareApprovalTransition(
     messages: expectedMessages,
     stepCount: session.stepCount,
     runTokenCount: session.runTokenCount,
+    pendingToolCalls: session.pendingToolCalls,
   };
 }
 
@@ -315,14 +313,41 @@ export function prepareSessionTransition(
   > | null,
   request: SessionTransitionRequest,
   validateToolInput: ToolInputValidator,
+  staleNonActionableCalls: Array<{ call: PendingToolCall; output: unknown }> = [],
 ): SessionTransition {
   return request.type === "message"
-    ? prepareMessageTransition(session, request.message)
+    ? prepareMessageTransition(session, request.message, staleNonActionableCalls)
     : prepareApprovalTransition(
         session,
         request.approvalResponses,
         validateToolInput,
       );
+}
+
+export async function prepareSessionTransitionWithStore(
+  session: Pick<ChatSession, "messages" | "pendingToolCalls" | "stepCount" | "runTokenCount" | "status"> | null,
+  request: SessionTransitionRequest,
+  validateToolInput: ToolInputValidator,
+  transaction?: PoolClient,
+): Promise<SessionTransition> {
+  const stale: Array<{ call: PendingToolCall; output: unknown }> = [];
+  if (request.type === "message" && session?.status === "awaiting_approval") {
+    const store = getChatTestOverrides()?.orderStore ?? createOrderStore();
+    for (const call of session.pendingToolCalls) {
+      if (call.toolName !== "update_record" || !call.input || typeof call.input !== "object") continue;
+      const input = call.input as { record_id?: unknown; patch?: unknown };
+      if (typeof input.record_id !== "string" || !input.patch || typeof input.patch !== "object") continue;
+      const output = await withOrderDatabase(() =>
+        store.checkUpdate(input.record_id as string, input.patch as DemoOrderUpdate, transaction),
+      );
+      if (!output.ok) {
+        stale.push({ call, output: { ok: false, error: output.error } });
+      } else if (!("approvalRequired" in output)) {
+        stale.push({ call, output });
+      }
+    }
+  }
+  return prepareSessionTransition(session, request, validateToolInput, stale);
 }
 
 function toChatSession(row: ChatSessionRow): ChatSession {
@@ -385,12 +410,17 @@ export async function deleteChatSession(
   }
 }
 
-export async function beginChatRun<T>(
+export async function beginChatRun<T, A = never>(
   chatId: string,
   userId: string | null,
   request: SessionTransitionRequest,
   validateToolInput: ToolInputValidator,
   validateTransition: (transition: SessionTransition) => Promise<T> | T,
+  completeApproval?: (
+    transition: SessionTransition,
+    validation: T,
+    client: PoolClient,
+  ) => Promise<{ messages: UIMessage[]; result: A }>,
 ) {
   const client = await getDatabasePool().connect();
 
@@ -404,14 +434,29 @@ export async function beginChatRun<T>(
       [chatId, userId],
     );
     const existing = result.rows[0] ? toChatSession(result.rows[0]) : null;
-    const transition = prepareSessionTransition(
+    const transition = await prepareSessionTransitionWithStore(
       existing,
       request,
       validateToolInput,
+      client,
     );
     const validationResult = await validateTransition(transition);
 
-    if (existing) {
+    let approvalResult: A | undefined;
+    if (request.type === "approval" && completeApproval && existing) {
+      await client.query("SET LOCAL statement_timeout = '15s'");
+      const completed = await completeApproval(transition, validationResult, client);
+      approvalResult = completed.result;
+      const saved = await client.query(
+        `UPDATE chat_agent_sessions
+         SET messages = $2, pending_tool_calls = '[]'::jsonb,
+             step_count = $3, run_token_count = $4,
+             status = 'ready', updated_at = now()
+         WHERE chat_id = $1 AND user_id IS NOT DISTINCT FROM $5`,
+        [chatId, JSON.stringify(completed.messages), transition.stepCount, transition.runTokenCount, userId],
+      );
+      if (saved.rowCount !== 1) throw new Error("The chat checkpoint could not be saved.");
+    } else if (existing) {
       await client.query(
         `UPDATE chat_agent_sessions
          SET messages = $2, pending_tool_calls = '[]'::jsonb,
@@ -442,7 +487,7 @@ export async function beginChatRun<T>(
     }
 
     await client.query("COMMIT");
-    return { ...transition, validationResult };
+    return { ...transition, validationResult, approvalResult };
   } catch (error) {
     await client.query("ROLLBACK");
     throw error;
@@ -457,14 +502,16 @@ export async function finishChatRun({
   messages,
   stepCount,
   runTokenCount,
+  orderSnapshots = new Map(),
 }: {
   chatId: string;
   userId: string | null;
   messages: UIMessage[];
   stepCount: number;
   runTokenCount: number;
+  orderSnapshots?: ReadonlyMap<string, OrderApprovalSnapshot>;
 }) {
-  const pendingToolCalls = getPendingToolCalls(messages);
+  const pendingToolCalls = getPendingToolCalls(messages, orderSnapshots);
   const status = pendingToolCalls.length > 0 ? "awaiting_approval" : "ready";
   const result = await getDatabasePool().query(
     `UPDATE chat_agent_sessions

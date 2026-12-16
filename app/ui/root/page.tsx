@@ -21,6 +21,7 @@ import type { RetrievalTrace } from "@/lib/rag/retrieval-trace";
 import { RetrievalTracePanel } from "@/components/retrieval-trace-panel";
 import {
   claimApprovalDecision,
+  getChatRequestFailureMessage,
   getApprovalResponsesForResume,
   shouldSubmitApprovalResumeOnce,
 } from "@/lib/chat-approval-ui";
@@ -46,7 +47,7 @@ type TokenAuditMetrics = {
 };
 
 type DocumentCitation = {
-  id: number;
+  id: number | string;
   chunkId: string;
   sourceFile: string;
   pageNumber: number | null;
@@ -129,6 +130,7 @@ export default function ChatComponent() {
     () => new Set(),
   );
   const approvalResumeGateRef = useRef({ armed: false });
+  const approvalResumeInFlightRef = useRef(false);
   const submittedApprovalIdsRef = useRef(new Set<string>());
   const chatScrollRef = useRef<HTMLDivElement>(null);
   const shouldFollowChatRef = useRef(true);
@@ -174,14 +176,15 @@ export default function ChatComponent() {
       ),
     onError: (err) => {
       console.error("UI Stream disconnect:", err);
+      const approvalResumeFailed = approvalResumeInFlightRef.current;
+      approvalResumeInFlightRef.current = false;
       approvalResumeGateRef.current.armed = false;
       submittedApprovalIdsRef.current.clear();
       setSubmittingApprovalIds(new Set());
-      setRestoreError(
-        "The approval decision could not be completed. Refresh the conversation and check its saved status before trying again.",
-      );
+      setRestoreError(getChatRequestFailureMessage(approvalResumeFailed));
     },
     onFinish() {
+      approvalResumeInFlightRef.current = false;
       approvalResumeGateRef.current.armed = false;
       submittedApprovalIdsRef.current.clear();
       setSubmittingApprovalIds(new Set());
@@ -275,6 +278,7 @@ export default function ChatComponent() {
 
       setMessages([]);
       setInput("");
+      approvalResumeInFlightRef.current = false;
       approvalResumeGateRef.current.armed = false;
       submittedApprovalIdsRef.current.clear();
       setSubmittingApprovalIds(new Set());
@@ -324,6 +328,8 @@ export default function ChatComponent() {
     }
 
     setSubmittingApprovalIds((current) => new Set(current).add(approvalId));
+    setRestoreError("");
+    approvalResumeInFlightRef.current = true;
     approvalResumeGateRef.current.armed = true;
 
     if (editedInput !== undefined) {
@@ -352,6 +358,7 @@ export default function ChatComponent() {
       });
       setEditingApprovalId(null);
     } catch (approvalError) {
+      approvalResumeInFlightRef.current = false;
       submittedApprovalIdsRef.current.delete(approvalId);
       approvalResumeGateRef.current.armed = false;
       setSubmittingApprovalIds((current) => {

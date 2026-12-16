@@ -16,6 +16,7 @@ export type AnswerCitation = {
 
 export const NO_DOCUMENT_ANSWER =
   "The uploaded document does not contain enough information to answer this question.";
+export const DOCUMENT_NOT_COVERED_ANSWER = "The document doesn't cover this.";
 export const DOCUMENT_ANSWER_TIMEOUT_MESSAGE =
   "The answer service timed out, please try again.";
 export const DOCUMENT_ANSWER_FAILURE_MESSAGE =
@@ -33,13 +34,13 @@ export function buildUnverifiedDocumentAnswer(
   retryFailure: "timeout" | "rate-limit" | "unverified" = "unverified",
 ) {
   const candidate = answer.trim();
-  if (!candidate || candidate === NO_DOCUMENT_ANSWER) return null;
+  if (!candidate) return null;
 
   const note =
     retryFailure === "timeout"
       ? "The citation retry timed out. This best-effort answer may not be fully supported by the document."
       : retryFailure === "rate-limit"
-        ? "The service is busy, please try again shortly. This best-effort answer may not be fully supported by the document."
+        ? "Citation verification could not be completed. This best-effort answer may not be fully supported by the document."
         : "Citation verification failed after one retry. This best-effort answer may not be fully supported by the document.";
   return `${candidate}\n\n${note}`;
 }
@@ -166,6 +167,11 @@ export function mapAnswerCitations(
 
 export function hasUncitedFactualStatements(answer: string) {
   const statements = answer
+    .replace(
+      /([.!?])\s*((?:\[\d+\]\s*)+)/g,
+      (_match, punctuation: string, citations: string) =>
+        ` ${citations.trim().replace(/\s+/g, " ")}${punctuation} `,
+    )
     .split(/(?<=[.!?])\s+|\n+/)
     .map((statement) => statement.trim())
     .filter(Boolean);

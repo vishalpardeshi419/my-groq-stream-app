@@ -248,6 +248,13 @@ test("grounded answers do not verify uncited factual statements", () => {
   );
 });
 
+test("citations after sentence punctuation support only the preceding claim", () => {
+  assert.equal(hasUncitedFactualStatements("The closure logs world.\u202f[1]"), false);
+  assert.equal(hasUncitedFactualStatements("First fact. [1] Another fact."), true);
+  assert.equal(hasUncitedFactualStatements("First fact. [1] Another fact. [2]"), false);
+  assert.equal(hasUncitedFactualStatements("First fact. [1]\nAnother fact."), true);
+});
+
 test("chat routing detects JavaScript topics without routing explicit other languages", () => {
   assert.equal(
     isJavaScriptQuestion(

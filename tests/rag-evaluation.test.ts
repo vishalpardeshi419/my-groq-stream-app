@@ -89,10 +89,12 @@ test("citation retry failure keeps an available answer separate from retrieval a
   assert.match(answer ?? "", /^The this keyword refers to the current object\./);
   assert.match(answer ?? "", /citations? .*verified|Citation verification failed/i);
   assert.notEqual(answer, NO_DOCUMENT_ANSWER);
-  assert.equal(buildUnverifiedDocumentAnswer(NO_DOCUMENT_ANSWER), null);
+  const abstention = buildUnverifiedDocumentAnswer(NO_DOCUMENT_ANSWER);
+  assert.ok(abstention?.startsWith(NO_DOCUMENT_ANSWER));
+  assert.match(abstention ?? "", /may not be fully supported by the document/i);
   assert.match(
     buildUnverifiedDocumentAnswer("Answer", "rate-limit") ?? "",
-    /the service is busy, please try again shortly/i,
+    /citation verification could not be completed/i,
   );
 });
 

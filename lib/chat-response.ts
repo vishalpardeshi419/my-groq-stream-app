@@ -23,6 +23,14 @@ export type ToolResultForFallback = {
   output: unknown;
 };
 
+export type SearchDocsCitation = {
+  id: string;
+  chunkId: string;
+  sourceFile: string;
+  pageNumber: number | null;
+  sectionTitle: string | null;
+};
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -36,6 +44,56 @@ function getToolResultValue(output: unknown) {
     return output.value;
   }
   return output;
+}
+
+export function getSearchDocsCitations(
+  results: ToolResultForFallback[],
+  answer: string,
+): SearchDocsCitation[] {
+  const citedIds = new Set(
+    [...answer.matchAll(/\[([^\]\s]+)\]/g)].map((match) => match[1]),
+  );
+  const citations = new Map<string, SearchDocsCitation>();
+
+  for (const result of results) {
+    if (result.toolName !== "search_docs") continue;
+    const output = getToolResultValue(result.output);
+    if (
+      !isRecord(output) ||
+      output.ok !== true ||
+      !Array.isArray(output.results)
+    ) {
+      continue;
+    }
+
+    for (const source of output.results) {
+      if (
+        !isRecord(source) ||
+        typeof source.source_id !== "string" ||
+        !citedIds.has(source.source_id) ||
+        typeof source.source_file !== "string"
+      ) {
+        continue;
+      }
+
+      citations.set(source.source_id, {
+        id: source.source_id,
+        chunkId:
+          typeof source.chunk_id === "string"
+            ? source.chunk_id
+            : source.source_id,
+        sourceFile: source.source_file,
+        pageNumber:
+          typeof source.page_number === "number" ? source.page_number : null,
+        sectionTitle:
+          typeof source.section_title === "string"
+            ? source.section_title
+            : null,
+      });
+    }
+  }
+
+  return [...citations.values()];
 }
 
 export function formatReadOnlyToolResultFallback(
@@ -92,6 +150,25 @@ export function formatReadOnlyToolResultFallback(
   ].join("\n");
 }
 
+function formatMissingRecordUpdateFallback(
+  results: ToolResultForFallback[],
+) {
+  for (const result of results) {
+    if (result.toolName !== "update_record") continue;
+    const output = getToolResultValue(result.output);
+    if (
+      isRecord(output) &&
+      output.ok === false &&
+      typeof output.error === "string" &&
+      output.error.startsWith("Record ") &&
+      output.error.endsWith(" was not found.")
+    ) {
+      return "The requested demo order was not found.";
+    }
+  }
+  return null;
+}
+
 export function getNoOpUpdateCompletion({
   results,
   modelText,
@@ -141,9 +218,12 @@ export function getToolResultFallbackForCompletion({
     finishReason !== "tool-calls" &&
     finishReason !== "error" &&
     finishReason !== "content-filter";
-  return modelProducedFinalAnswer
-    ? null
-    : formatReadOnlyToolResultFallback(results);
+  if (modelProducedFinalAnswer) return null;
+
+  return (
+    formatMissingRecordUpdateFallback(results) ??
+    formatReadOnlyToolResultFallback(results)
+  );
 }
 
 function needsLiveInformation(question: string) {

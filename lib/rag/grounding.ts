@@ -39,6 +39,10 @@ export function isDocumentRelevant(similarity: number) {
   return similarity >= DOCUMENT_RELEVANCE_THRESHOLD;
 }
 
+export function shouldVerifyDocumentCitations(coveredSubQueryCount: number) {
+  return coveredSubQueryCount > 0;
+}
+
 /**
  * Determines the answer path based on user intent and retrieval coverage.
  *

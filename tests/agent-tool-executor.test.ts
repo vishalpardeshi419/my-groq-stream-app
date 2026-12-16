@@ -288,6 +288,26 @@ test("per-tool timeouts override the shared timeout", async () => {
   });
 });
 
+test("a tool without a timeout retains parent cancellation", async () => {
+  const executeTool = createAgentToolExecutor(() => {}, {
+    timeoutMs: 5,
+    timeoutMsByTool: { search_docs: null },
+    maxRetries: 0,
+  });
+  assert.equal(await executeTool("search_docs", {}, () =>
+    new Promise((resolve) => setTimeout(() => resolve("completed"), 20)),
+  ), "completed");
+  const controller = new AbortController();
+  const execution = executeTool("search_docs", { query: "second" }, ({ signal }) =>
+    new Promise((_, reject) => {
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+    }), { signal: controller.signal });
+  controller.abort(new Error("Request cancelled."));
+  const result = await execution;
+  assert.ok(result && typeof result === "object" && "ok" in result);
+  assert.equal(result.ok, false);
+});
+
 test("oversized tool results are compacted to a bounded preview", async () => {
   const executeTool = createAgentToolExecutor(() => {}, {
     maxOutputTokens: 64,

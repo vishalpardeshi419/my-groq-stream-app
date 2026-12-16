@@ -1,4 +1,5 @@
 import { logStructuredEvent } from "@/lib/llm";
+import { getChatTestOverrides } from "@/lib/chat-test-context";
 import {
   buildDocumentAnswerPrompt,
 } from "./answer";
@@ -82,7 +83,7 @@ export async function retrieveGroundedQuestionWithTrace(input: {
 
   const retrievalResults = await Promise.all(
     plan.subQueries.map((query) =>
-      retrieveDocumentChunksWithTrace({
+      (getChatTestOverrides()?.retrieve ?? retrieveDocumentChunksWithTrace)({
         userId: input.userId,
         query,
         topK: input.topK,

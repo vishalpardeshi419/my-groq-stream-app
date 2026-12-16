@@ -113,6 +113,7 @@ export async function resolveApprovalResume({
   abortSignal,
   requestId,
   chatId,
+  abortOnExecutionError = false,
 }: {
   messages: UIMessage[];
   tools: ChatTools;
@@ -120,6 +121,7 @@ export async function resolveApprovalResume({
   abortSignal?: AbortSignal;
   requestId: string;
   chatId: string;
+  abortOnExecutionError?: boolean;
 }): Promise<ApprovalResumeResult> {
   const resolvedMessages = structuredClone(messages);
   const calls: ResolvedApprovalCall[] = [];
@@ -190,6 +192,7 @@ export async function resolveApprovalResume({
           toolName: getToolName(part),
           errorType: error instanceof Error ? error.name : typeof error,
         });
+        if (abortOnExecutionError) throw new Error(errorText);
         message.parts[partIndex] = {
           ...approvedPart,
           state: "output-error",

@@ -3,6 +3,7 @@ import test from "node:test";
 import type { UIMessage } from "ai";
 import {
   claimApprovalDecision,
+  getChatRequestFailureMessage,
   getApprovalResponsesForResume,
   shouldSubmitApprovalResumeOnce,
 } from "../lib/chat-approval-ui";
@@ -172,4 +173,19 @@ test("transport: each approval ID can be claimed once and independent IDs do not
   assert.equal(claimApprovalDecision(submitted, "approval-a"), true);
   assert.equal(claimApprovalDecision(submitted, "approval-a"), false);
   assert.equal(claimApprovalDecision(submitted, "approval-b"), true);
+});
+
+test("transport: ordinary request errors are not mislabeled as approval failures", () => {
+  assert.match(
+    getChatRequestFailureMessage(false),
+    /assistant request failed/,
+  );
+  assert.doesNotMatch(
+    getChatRequestFailureMessage(false),
+    /approval decision/,
+  );
+  assert.match(
+    getChatRequestFailureMessage(true),
+    /approval decision could not be completed/,
+  );
 });

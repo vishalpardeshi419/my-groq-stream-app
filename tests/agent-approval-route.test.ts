@@ -4,7 +4,7 @@ import path from "node:path";
 import test, { afterEach, before, after, mock } from "node:test";
 import type { UIMessage } from "ai";
 import { getDatabasePool } from "../lib/database";
-import { getRecord, updateRecord } from "../lib/agent-tools";
+import { getRecord, updateRecord, installOrderFixture, snapshot } from "./support/order-fixture";
 import { finishChatRun } from "../lib/chat-session-store";
 
 type ChatPost = typeof import("../app/api/chat/route").POST;
@@ -36,6 +36,7 @@ type PendingCall = {
 const CHAT_ID = "00000000-0000-4000-8000-0000000000a1";
 const OWNER = "user-owner";
 const OTHER_USER = "user-other";
+installOrderFixture();
 
 // "server-only" throws outside the Next.js bundler, so resolve it to an empty
 // module while the real route (and lib/auth) is imported.
@@ -103,6 +104,7 @@ function pendingSession(
       toolCallId: call.toolCallId,
       toolName: "update_record",
       input: call.input,
+      orderSnapshot: snapshot(),
     })),
     step_count: 2,
     run_token_count: 120,
@@ -145,6 +147,20 @@ function installHarness(row: SessionRow, signedInUserId: string | null) {
         : { rows: [], rowCount: 0 };
     }
     if (statement.startsWith("UPDATE chat_agent_sessions")) {
+      if (sql.includes("status = 'ready'")) {
+        const [chatId, messages, steps, tokens, userId] = parameters;
+        if (!ownedBy(userId, chatId)) return { rows: [], rowCount: 0 };
+        state.finishCount += 1;
+        state.row = {
+          ...state.row,
+          messages: JSON.parse(String(messages)) as UIMessage[],
+          pending_tool_calls: [],
+          step_count: Number(steps),
+          run_token_count: Number(tokens),
+          status: "ready",
+        };
+        return { rows: [], rowCount: 1 };
+      }
       if (sql.includes("pending_tool_calls = $3")) {
         const [chatId, messages, pending, steps, tokens, status, userId] =
           parameters;
@@ -255,6 +271,10 @@ test("store: an approval request is checkpointed as awaiting_approval with its p
     messages: running.messages,
     stepCount: 2,
     runTokenCount: 120,
+    orderSnapshots: new Map([
+      [shippedCall.toolCallId, snapshot()],
+      [openedCall.toolCallId, snapshot()],
+    ]),
   });
 
   assert.equal(state.row.status, "awaiting_approval");
@@ -281,6 +301,7 @@ test("store: a checkpoint cannot be written for a session that is not running", 
       messages: state.row.messages,
       stepCount: 2,
       runTokenCount: 120,
+      orderSnapshots: new Map([[shippedCall.toolCallId, snapshot()]]),
     }),
     /checkpoint could not be saved/,
   );
@@ -303,6 +324,39 @@ test("route: an approved decision runs the update once, streams the result, and 
   assert.deepEqual(state.row.pending_tool_calls, []);
   assert.equal(toolPartState(state.row, shippedCall.toolCallId), "output-available");
   assert.match(lastAssistantText(state.row), /now has status shipped/);
+});
+
+test("route: a missing order update returns not found without a model or approval resume", async () => {
+  const state = installHarness(
+    {
+      chat_id: CHAT_ID,
+      messages: [],
+      pending_tool_calls: [],
+      step_count: 0,
+      run_token_count: 0,
+      status: "ready",
+      user_id: OWNER,
+    },
+    OWNER,
+  );
+  const response = await post({
+    chatId: CHAT_ID,
+    message: {
+      id: "missing-order-user-message",
+      role: "user",
+      parts: [{ type: "text", text: "Update demo order 999 to shipped." }],
+    },
+  });
+  const body = await response.text();
+
+  assert.equal(response.status, 200);
+  assert.match(body, /Order 999 was not found/);
+  assert.doesNotMatch(body, /tool-approval-request|approval-resume/);
+  assert.equal(state.finishCount, 1);
+  assert.equal(state.row.status, "ready");
+  assert.deepEqual(state.row.pending_tool_calls, []);
+  assert.match(lastAssistantText(state.row), /Order 999 was not found/);
+  assert.equal(getRecord("999").ok, false);
 });
 
 test("route: a rejected decision never runs the tool and persists a denial with an answer", async () => {

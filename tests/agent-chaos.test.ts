@@ -5,16 +5,18 @@ import { createAgentToolExecutor } from "../lib/agent-tool-executor";
 import {
   calculate,
   getCurrentTime,
-  getOrderDetails,
   searchNotes,
   searchRefundPolicy,
 } from "../lib/agent-tools";
+import { getOrderDetails, installOrderFixture } from "./support/order-fixture";
 import {
   DuplicateChatRequestError,
   prepareSessionTransition,
   type ApprovalResponse,
 } from "../lib/chat-session-store";
 import { createChatTools } from "../lib/chat-tools";
+
+installOrderFixture();
 
 type ChaosTask = {
   name: string;

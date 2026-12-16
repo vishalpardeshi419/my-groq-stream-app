@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { UIMessage } from "ai";
+import type { PoolClient } from "pg";
 
 import {
   createChatTools,
@@ -11,7 +12,9 @@ import {
 import {
   getRecord,
   updateRecord,
-} from "../lib/agent-tools";
+  installOrderFixture,
+  snapshot,
+} from "./support/order-fixture";
 
 import {
   prepareSessionTransition,
@@ -19,6 +22,7 @@ import {
 } from "../lib/chat-session-store";
 
 const chatId = "00000000-0000-4000-8000-000000000001";
+installOrderFixture();
 
 const updateInput = {
   record_id: "123",
@@ -48,6 +52,7 @@ function createPendingSession() {
         toolCallId: "update-call",
         toolName: "update_record",
         input: updateInput,
+        orderSnapshot: snapshot(),
       },
     ],
     stepCount: 2,
@@ -69,18 +74,24 @@ function approvalResponse(approved: boolean): ApprovalResponse[] {
 test(
   "approval gate prevents execution before approval and prevents duplicate execution",
   async () => {
-    const tools = createChatTools(chatId);
+    const tools = createChatTools(chatId, undefined, {
+      approvedOrderUpdates: new Map([["update-call", {
+        approvalId: "update-approval",
+        snapshot: snapshot(),
+      }]]),
+      approvalTransaction: {} as PoolClient,
+    });
     const updateTool = tools.update_record;
 
     assert.equal(
       typeof updateTool.needsApproval === "function"
-        ? updateTool.needsApproval(updateInput, {} as never)
+        ? await updateTool.needsApproval(updateInput, {} as never)
         : updateTool.needsApproval,
       true,
     );
     assert.equal(
       typeof updateTool.needsApproval === "function"
-        ? updateTool.needsApproval({
+        ? await updateTool.needsApproval({
             record_id: "123",
             patch: { opened: false },
           }, {} as never)
@@ -202,3 +213,34 @@ test(
     }
   },
 );
+
+test("updating a missing record does not request approval and returns not found", async () => {
+  const updateTool = createChatTools(chatId).update_record;
+  const missingRecordInput = {
+    record_id: "999",
+    patch: { status: "shipped" as const },
+  };
+  const execute = updateTool.execute;
+  assert.ok(execute);
+
+  assert.equal(
+    typeof updateTool.needsApproval === "function"
+      ? await updateTool.needsApproval(missingRecordInput, {} as never)
+      : updateTool.needsApproval,
+    false,
+  );
+
+  const result = await execute(missingRecordInput, {
+    toolCallId: "missing-record-update",
+    messages: [],
+    abortSignal: new AbortController().signal,
+  } as never);
+
+  assert.deepEqual(result, {
+    ok: false,
+    error: "Record 999 was not found.",
+    retryable: false,
+    code: "tool-error",
+  });
+  assert.equal(getRecord("999").ok, false);
+});

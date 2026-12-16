@@ -11,6 +11,12 @@ export type ApprovalResumeResponse = {
   input?: unknown;
 };
 
+export function getChatRequestFailureMessage(isApprovalResume: boolean) {
+  return isApprovalResume
+    ? "The approval decision could not be completed. Refresh the conversation and check its saved status before trying again."
+    : "The assistant request failed. Refresh the conversation and try again.";
+}
+
 export function getApprovalResponsesForResume(
   messages: UIMessage[],
   submittedIds?: ReadonlySet<string>,

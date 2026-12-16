@@ -11,13 +11,15 @@ import {
   getRecord,
   getCurrentTime,
   getOrderDetails,
-  isRecordUpdateNoop,
   listRecords,
   searchNotes,
   searchRefundPolicy,
   simulateRefund,
-  updateRecord,
+  withOrderDatabase,
 } from "@/lib/agent-tools";
+import { createOrderStore, type OrderApprovalSnapshot, type OrderStore } from "@/lib/order-store";
+import { getChatTestOverrides } from "@/lib/chat-test-context";
+import type { PoolClient } from "pg";
 import {
   createAgentToolExecutor,
   getToolFaultInjectorFromEnv,
@@ -31,9 +33,10 @@ export const CHAT_TOOL_INSTRUCTIONS = [
   "Use calculator for arithmetic instead of estimating.",
   "Use search_notes when the user asks about saved notes.",
   "Use search_docs only when the user asks about their uploaded documents. Cite exact source_id values returned by search_docs for claims based on those excerpts. An empty result means no matching chunks were found; a failed search means the documents could not be searched, not that they lack the answer.",
-  "Use get_record and list_records to inspect the available demo order records. These records are an in-memory fixture, not durable user data.",
+  "Use get_record and list_records to inspect the available demo order records.",
   "When the user explicitly requests a supported change to a demo order, call update_record immediately. Do not ask them to type approval in chat: the app will show its Approve/Reject card for a real change. An identical patch is a no-op and needs no approval; explain that no update was necessary. Do not claim a change happened unless the tool reports changed=true.",
   "Use get_weather when the user asks for current weather. If it returns ok=false, explain the error and do not invent weather data.",
+  "For a question asking both about uploaded documents and current weather, search only the document-related question with search_docs, call get_weather for the requested location, and answer both parts. Cite document claims with exact source_id values; use only the weather tool result for weather claims. Report one tool's failure without discarding the other result.",
   "Use get_recent_usage when the user asks about token usage or recent request performance. This reads only this chat's locally captured usage events.",
   "For refund questions, search_refund_policy first, then get_order_details. Only call refund_order after confirming the order meets the policy. refund_order is simulated and always requires explicit human approval through the app's Approve/Reject card; do not ask for approval in chat.",
 ].join(" ");
@@ -163,7 +166,7 @@ export const CHAT_TOOL_SCHEMAS = [
   {
     name: "update_record",
     description:
-      "Propose a narrowly scoped status/opened update to an in-memory demo order. Always requires explicit human approval and is not durable.",
+      "Propose a narrowly scoped status/opened update to a demo order. Changes require explicit human approval.",
     inputSchema: z.toJSONSchema(updateRecordInputSchema),
   },
   {
@@ -220,10 +223,25 @@ export function createChatTools(
   options: {
     userId?: string | null;
     searchDocuments?: ChatDocumentSearch;
+    weatherLookup?: typeof fetchCurrentWeather;
+    documentSearchMaxResults?: 3 | 5;
+    documentSearchTimeoutMs?: number | null;
+    maxToolOutputTokens?: number | null;
+    orderStore?: OrderStore;
+    onOrderApproval?: (toolCallId: string, snapshot: OrderApprovalSnapshot) => void;
+    approvedOrderUpdates?: ReadonlyMap<string, {
+      approvalId: string;
+      snapshot: OrderApprovalSnapshot;
+    }>;
+    approvalTransaction?: PoolClient;
   } = {},
 ) {
-  const { userId = null, searchDocuments = defaultChatDocumentSearch } =
-    options;
+  const {
+    userId = null,
+    searchDocuments = defaultChatDocumentSearch,
+    weatherLookup = fetchCurrentWeather,
+    orderStore = getChatTestOverrides()?.orderStore ?? createOrderStore(),
+  } = options;
   const executeTool = createAgentToolExecutor((toolName, error) => {
     logStructuredEvent("llm.tool.execution_failed", {
       chatId,
@@ -234,9 +252,12 @@ export function createChatTools(
   }, {
     injectFault: getToolFaultInjectorFromEnv(),
     timeoutMsByTool: {
-      search_docs: 15_000,
+      search_docs: options.documentSearchTimeoutMs === undefined
+        ? 15_000
+        : options.documentSearchTimeoutMs,
       get_weather: 10_000,
     },
+    maxOutputTokens: options.maxToolOutputTokens,
     onEvent(event) {
       logStructuredEvent(`agent.tool.${event.type}`, {
         chatId,
@@ -245,6 +266,8 @@ export function createChatTools(
       });
     },
   });
+
+  const completedVersions = new Map<string, { original: number; current: number }>();
 
   return {
     get_time: tool({
@@ -283,7 +306,11 @@ export function createChatTools(
     search_docs: tool({
       description:
         "Search the signed-in user's uploaded documents and return source IDs for citations. Do not treat retrieval failure as evidence that the documents lack the answer.",
-      inputSchema: searchDocsInputSchema,
+      inputSchema: options.documentSearchMaxResults === 5
+        ? searchDocsInputSchema.extend({
+            top_k: z.number().int().min(1).max(5).default(5),
+          })
+        : searchDocsInputSchema,
       execute: async ({ query, top_k }, { abortSignal }) =>
         executeTool(
           "search_docs",
@@ -332,7 +359,7 @@ export function createChatTools(
           "get_weather",
           { location, units },
           async ({ signal }) => {
-            const weather = await fetchCurrentWeather({
+            const weather = await weatherLookup({
               location,
               units,
               signal,
@@ -413,48 +440,98 @@ export function createChatTools(
         executeTool(
           "get_order_details",
           { orderId },
-          () => getOrderDetails(orderId),
+          () => getOrderDetails(orderId, orderStore, options.approvalTransaction),
           { signal: abortSignal },
         ),
     }),
     get_record: tool({
       description:
-        "Read one record from the in-memory demo order fixture; this is not persistent user data.",
+        "Read one demo order record.",
       inputSchema: recordInputSchema,
       execute: async ({ record_id }, { abortSignal }) =>
         executeTool(
           "get_record",
           { record_id },
-          () => getRecord(record_id),
+          () => getRecord(record_id, orderStore, options.approvalTransaction),
           { signal: abortSignal },
         ),
     }),
     list_records: tool({
       description:
-        "List in-memory demo order records, optionally filtered by status.",
+        "List demo order records, optionally filtered by status.",
       inputSchema: listRecordsInputSchema,
       execute: async ({ status }, { abortSignal }) =>
         executeTool(
           "list_records",
           { status },
-          () => listRecords(status),
+          () => listRecords(status, orderStore, options.approvalTransaction),
           { signal: abortSignal },
         ),
     }),
     update_record: tool({
       description:
-        "Update allowlisted fields on an in-memory demo order. A real change requires explicit human approval; an identical patch returns a no-op result without approval or a write.",
+        "Update allowlisted fields on a demo order. A real change requires explicit human approval; an identical patch returns a no-op result without approval or a write.",
       inputSchema: updateRecordInputSchema,
-      needsApproval: ({ record_id, patch }) =>
-        requiresChatToolApproval("update_record") &&
-        !isRecordUpdateNoop(record_id, patch),
-      execute: async ({ record_id, patch }, { abortSignal }) =>
-        executeTool(
+      needsApproval: async ({ record_id, patch }, { toolCallId }) => {
+        const result = await withOrderDatabase(() => orderStore.checkUpdate(record_id, patch));
+        if (result.ok && "approvalRequired" in result) {
+          options.onOrderApproval?.(toolCallId, {
+            orderId: record_id,
+            version: result.version,
+            expiresAt: result.expiresAt,
+          });
+          return requiresChatToolApproval("update_record");
+        }
+        return false;
+      },
+      execute: async ({ record_id, patch }, { abortSignal, toolCallId }) => {
+        const approved = options.approvedOrderUpdates?.get(toolCallId);
+        if (approved) {
+          if (!options.approvalTransaction || approved.snapshot.orderId !== record_id) {
+            return { ok: false as const, error: "This update requires a new approval.", code: "approval-required" };
+          }
+          const prior = completedVersions.get(record_id);
+          const expectedVersion = prior?.original === approved.snapshot.version
+            ? prior.current
+            : approved.snapshot.version;
+          logStructuredEvent("agent.tool.started", {
+            chatId, requestId, toolName: "update_record", attempt: 1,
+          });
+          const result = await orderStore.executeApprovedUpdate({
+            chatId,
+            approvalId: approved.approvalId,
+            orderId: record_id,
+            expectedVersion,
+            expiresAt: approved.snapshot.expiresAt,
+            patch,
+          }, options.approvalTransaction);
+          logStructuredEvent(result.ok ? "agent.tool.completed" : "agent.tool.failed", {
+            chatId, requestId, toolName: "update_record", attempt: 1,
+            ...(!result.ok ? { code: result.code } : {}),
+          });
+          if (result.ok) {
+            completedVersions.set(record_id, {
+              original: approved.snapshot.version,
+              current: result.record.version,
+            });
+          }
+          return result;
+        }
+        return executeTool(
           "update_record",
           { record_id, patch },
-          () => updateRecord(record_id, patch),
+          async () => {
+            const result = await withOrderDatabase(() => orderStore.checkUpdate(record_id, patch));
+            if (!result.ok && result.code === "not-found") {
+              return { ok: false as const, error: result.error };
+            }
+            return result.ok && "approvalRequired" in result
+              ? { ok: false as const, error: "This update requires an approval.", code: "approval-required" }
+              : result;
+          },
           { signal: abortSignal, maxRetries: 0 },
-        ),
+        );
+      },
     }),
     refund_order: tool({
       description:
@@ -465,7 +542,7 @@ export function createChatTools(
         executeTool(
           "refund_order",
           { orderId, amount },
-          () => simulateRefund(orderId, amount),
+          () => simulateRefund(orderId, amount, orderStore, options.approvalTransaction),
           { signal: abortSignal, maxRetries: 0 },
         ),
     }),
@@ -489,6 +566,27 @@ export function createChatTools(
         ),
     }),
   };
+}
+
+export function getRequiredMixedDocumentWeatherToolChoice(stepNumber: number) {
+  if (stepNumber === 0) {
+    return { type: "tool" as const, toolName: "search_docs" as const };
+  }
+  if (stepNumber === 1) {
+    return { type: "tool" as const, toolName: "get_weather" as const };
+  }
+  return undefined;
+}
+
+export function buildMixedDocumentWeatherInstructions() {
+  return "This request has two independent tasks. First, call search_docs using only the document-related sub-question; do not include the weather request in the document search. Then call get_weather for the location requested by the user. Both calls are required, in that order. In the final answer, answer both parts separately. Cite document-supported claims using only exact [source_id] values returned by search_docs. Use only get_weather output for weather claims. If one tool fails or returns no results, report that part honestly and still provide the other successful result. Never infer weather from the document or say the document must cover weather.";
+}
+
+export function buildMixedDocumentWeatherTaskMessage(
+  documentQuestion: string,
+  weatherLocation: string,
+) {
+  return `Task details for the combined request: document question ${JSON.stringify(documentQuestion)}; weather location ${JSON.stringify(weatherLocation)}.`;
 }
 
 export function validateChatToolInput(toolName: string, input: unknown) {
@@ -527,4 +625,19 @@ export function getRequiredInitialToolChoice(
   }
 
   return { type: "tool" as const, toolName: "update_record" as const };
+}
+
+export async function getMissingDemoOrderUpdateId(
+  question: string,
+  isToolIntent: boolean,
+  orderStore: OrderStore = getChatTestOverrides()?.orderStore ?? createOrderStore(),
+) {
+  if (!getRequiredInitialToolChoice(question, isToolIntent, 0)) return null;
+
+  const match =
+    /\b(?:demo\s+)?orders?\s+(?:id\s*)?#?([a-z0-9_-]*\d[a-z0-9_-]*)\b/i.exec(
+      question,
+    );
+  const recordId = match?.[1];
+  return recordId && !(await getRecord(recordId, orderStore)).ok ? recordId : null;
 }

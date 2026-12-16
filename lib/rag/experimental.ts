@@ -10,6 +10,16 @@ type RerankableChunk = {
 
 export type QuestionIntent = "document" | "general" | "tool" | "ambiguous";
 
+export type MixedDocumentWeatherQuestion = {
+  documentQuestion: string;
+  weatherLocation: string;
+};
+
+const DOCUMENT_REFERENCE_PATTERN =
+  /\b(?:uploaded|attached|provided)\s+(?:document|file|pdf)\b|\b(?:in|from|according to)\s+(?:the\s+)?(?:[a-z][\w+-]*\s+){0,3}(?:document|pdf|file)\b|\b(?:document|pdf|file)\s+(?:say|says|state|states|contain|contains|cover|covers|explain|explains|show|shows)\b/i;
+const MIXED_WEATHER_QUESTION_PATTERN =
+  /(?:,\s*|\s+)(?:and\s+)?(?:what(?:'s| is)\s+)?(?:the\s+)?weather\s+(?:in|for)\s+([^?!]+?)\s*[?!]*$/i;
+
 export function classifyQuestionIntent(question: string): {
   intent: QuestionIntent;
   reason:
@@ -21,11 +31,7 @@ export function classifyQuestionIntent(question: string): {
     | "ambiguous";
 } {
   const normalized = cleanQuestionForRetrieval(question);
-  if (
-    /\b(?:uploaded|attached|provided)\s+(?:document|file|pdf)\b|\b(?:in|from|according to)\s+(?:the\s+)?(?:document|pdf|file)\b/i.test(
-      normalized,
-    )
-  ) {
+  if (DOCUMENT_REFERENCE_PATTERN.test(normalized)) {
     return { intent: "document", reason: "document-reference" };
   }
   if (
@@ -39,7 +45,7 @@ export function classifyQuestionIntent(question: string): {
     return { intent: "general", reason: "casual-greeting" };
   }
   if (
-    /^(?:(?:what(?:'s| is)?\s+)?(?:the\s+)?(?:weather|forecast)\b|(?:what(?:'s| is the )?(?:current )?time\b)|(?:what is|who is) the (?:capital|president|population) of\b)/i.test(
+    /^(?:(?:what(?:'s| is)?\s+)?(?:the\s+)?(?:weather|forecast)\b|(?:what(?:'s| is the )?(?:current )?time\b)|(?:what is|who is) the (?:capital|president|population) of\b|why is (?:the )?sky\b)/i.test(
       normalized,
     )
   ) {
@@ -53,7 +59,7 @@ export function classifyQuestionIntent(question: string): {
   const isListRequest =
     /\b(?:list|show)\s+(?:all\s+)?(?:orders?|records?)\b/i.test(normalized);
   const hasApplicationAction =
-    /\b(?:show|give|get|find|look\s*up|lookup|check|view|fetch|retrieve|tell|update|change|modify|set|refund|list)\b/i.test(
+    /\b(?:show|give|get|find|look\s*up|lookup|check|view|fetch|retrieve|read|tell|update|change|modify|set|refund|list)\b/i.test(
       normalized,
     );
   if (
@@ -64,6 +70,30 @@ export function classifyQuestionIntent(question: string): {
   }
 
   return { intent: "ambiguous", reason: "ambiguous" };
+}
+
+export function getMixedDocumentWeatherQuestion(
+  question: string,
+): MixedDocumentWeatherQuestion | null {
+  const normalized = cleanQuestionForRetrieval(question);
+  if (!DOCUMENT_REFERENCE_PATTERN.test(normalized)) return null;
+
+  const weatherMatch = MIXED_WEATHER_QUESTION_PATTERN.exec(normalized);
+  const weatherLocation = weatherMatch?.[1]?.trim().replace(/[.,;]+$/, "");
+  const documentQuestion = weatherMatch
+    ? normalized
+        .slice(0, weatherMatch.index)
+        .replace(/[,\s;]+$/, "")
+        .trim()
+    : "";
+  if (!weatherLocation || !documentQuestion) return null;
+
+  return {
+    documentQuestion: /[?!.]$/.test(documentQuestion)
+      ? documentQuestion
+      : `${documentQuestion}?`,
+    weatherLocation,
+  };
 }
 
 export function shouldRetrieveDocuments(intent: QuestionIntent) {

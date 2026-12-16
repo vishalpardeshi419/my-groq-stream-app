@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   classifyQuestionIntent,
+  getMixedDocumentWeatherQuestion,
   parseQuestionDecomposition,
   planQuestionForRetrieval,
   shouldRetrieveDocuments,
@@ -44,6 +45,17 @@ function makeChunk(input: {
     similarity: input.similarity,
   };
 }
+
+test("general sky, record reads, and explicitly indexed documents use the intended routes", () => {
+  assert.equal(classifyQuestionIntent("Why is the sky blue?").intent, "general");
+  assert.equal(classifyQuestionIntent("Read record 123 and calculate its amount in thousands.").intent, "tool");
+  assert.equal(
+    classifyQuestionIntent("According to the indexed JavaScript document, what does the closure print after foo changes to 'world'?").intent,
+    "document",
+  );
+  assert.equal(classifyQuestionIntent("Why is the sky blue according to the document?").intent, "document");
+  assert.equal(classifyQuestionIntent("What is a closure?").intent, "ambiguous");
+});
 
 test("Test 1: Simple document question - one retrieval query, grounded answer, citations", async () => {
   const question = "What is a closure?";
@@ -365,6 +377,25 @@ test("Test 5: Unrelated general question - general mode only when explicitly per
   assert.equal(determineAnswerPath(0, ambiguousIntent, true), "general");
 });
 
+test("document-only, weather-only, and mixed document/weather requests route separately", () => {
+  const mixedQuestion =
+    "What does the document say about closures, and what's the weather in Pune?";
+  const mixedIntent = classifyQuestionIntent(mixedQuestion);
+  assert.equal(mixedIntent.intent, "document");
+  assert.deepEqual(getMixedDocumentWeatherQuestion(mixedQuestion), {
+    documentQuestion: "What does the document say about closures?",
+    weatherLocation: "Pune",
+  });
+
+  const documentQuestion = "What does the document say about closures?";
+  assert.equal(classifyQuestionIntent(documentQuestion).intent, "document");
+  assert.equal(getMixedDocumentWeatherQuestion(documentQuestion), null);
+
+  const weatherQuestion = "What's the weather in Pune?";
+  assert.equal(classifyQuestionIntent(weatherQuestion).intent, "general");
+  assert.equal(getMixedDocumentWeatherQuestion(weatherQuestion), null);
+});
+
 test("standalone greetings route to general chat without document citation checks", () => {
   for (const greeting of ["Hi", "Hello!", "Hey there."]) {
     const intent = classifyQuestionIntent(greeting);
@@ -507,6 +538,27 @@ test("successful read-only weather results are preserved when the model cannot f
   assert.match(fallback, /not as model-generated text/);
   assert.ok(fallback.includes(JSON.stringify(weatherResult, null, 2)));
   assert.equal(fallback.includes("general-knowledge answer"), false);
+});
+
+test("a missing-record update result is surfaced if model continuation fails", () => {
+  const fallback = getToolResultFallbackForCompletion({
+    results: [
+      {
+        toolCallId: "missing-order-call",
+        toolName: "update_record",
+        output: {
+          ok: false,
+          error: "Record 999 was not found.",
+          code: "tool-error",
+          retryable: false,
+        },
+      },
+    ],
+    modelText: "",
+    finishReason: "error",
+  });
+
+  assert.equal(fallback, "The requested demo order was not found.");
 });
 
 test("tool-result fallback skips failed, side-effecting, duplicate, and oversized outputs", () => {
