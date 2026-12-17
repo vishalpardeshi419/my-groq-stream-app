@@ -458,6 +458,9 @@ export default function ChatComponent() {
                   Documents
                 </a>
               )}
+              <a href="/traces" className="text-slate-300 hover:text-white">
+                Traces
+              </a>
               <div className="flex flex-wrap items-center gap-3 text-sm">
                 {isAuthPending ? (
                   <span className="text-xs text-slate-400" role="status">

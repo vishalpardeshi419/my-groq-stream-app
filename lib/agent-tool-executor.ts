@@ -1,4 +1,5 @@
 import { countTokens } from "gpt-tokenizer/model/gpt-oss-120b";
+import { randomUUID } from "node:crypto";
 
 export type ToolExecutionFailure = {
   ok: false;
@@ -18,10 +19,14 @@ export type TruncatedToolOutput = {
 
 export type ToolExecutionEvent = {
   type: "started" | "retry" | "completed" | "failed" | "timeout" | "compacted";
+  toolCallId: string;
   toolName: string;
   attempt: number;
   delayMs?: number;
   code?: string;
+  durationMs?: number;
+  elapsedMs?: number;
+  retries?: number;
 };
 
 type ToolExecutionErrorReporter = (
@@ -310,8 +315,10 @@ export function createAgentToolExecutor(
     toolName: string,
     input: unknown,
     execute: (context: { signal: AbortSignal }) => Result | Promise<Result>,
-    executionOptions: { maxRetries?: number; signal?: AbortSignal } = {},
+    executionOptions: { maxRetries?: number; signal?: AbortSignal; toolCallId?: string } = {},
   ): Promise<Result | ToolExecutionFailure | TruncatedToolOutput> {
+    const toolCallId = executionOptions.toolCallId ?? randomUUID();
+    const callStartedAt = Date.now();
     const configuredTimeout = options.timeoutMsByTool?.[toolName];
     const toolTimeoutMs = configuredTimeout === undefined ? timeoutMs : configuredTimeout;
     const key = `${toolName}:${stableSerialize(input)}`;
@@ -334,7 +341,15 @@ export function createAgentToolExecutor(
     > => {
       const retries = executionOptions.maxRetries ?? maxRetries;
       for (let attempt = 1; attempt <= retries + 1; attempt += 1) {
-        options.onEvent?.({ type: "started", toolName, attempt });
+        const attemptStartedAt = Date.now();
+        options.onEvent?.({
+          type: "started",
+          toolCallId,
+          toolName,
+          attempt,
+          elapsedMs: Math.max(0, Date.now() - callStartedAt),
+          retries: attempt - 1,
+        });
         try {
           const injected = await options.injectFault?.(toolName, input, attempt);
           const result = await runWithTimeout(
@@ -371,10 +386,14 @@ export function createAgentToolExecutor(
             ) + Math.floor(random() * jitterMs);
             options.onEvent?.({
               type: "retry",
+              toolCallId,
               toolName,
               attempt,
               delayMs,
               code: result.code,
+              durationMs: Math.max(0, Date.now() - attemptStartedAt),
+              elapsedMs: Math.max(0, Date.now() - callStartedAt),
+              retries: attempt,
             });
             await wait(delayMs, executionOptions.signal);
             continue;
@@ -385,15 +404,23 @@ export function createAgentToolExecutor(
           if (compacted.compacted) {
             options.onEvent?.({
               type: "compacted",
+              toolCallId,
               toolName,
               attempt,
               code: "output-truncated",
+              durationMs: Math.max(0, Date.now() - attemptStartedAt),
+              elapsedMs: Math.max(0, Date.now() - callStartedAt),
+              retries: attempt - 1,
             });
           }
           options.onEvent?.({
             type: isStructuredFailure(compacted.value) ? "failed" : "completed",
+            toolCallId,
             toolName,
             attempt,
+            durationMs: Math.max(0, Date.now() - attemptStartedAt),
+            elapsedMs: Math.max(0, Date.now() - callStartedAt),
+            retries: attempt - 1,
             ...(isStructuredFailure(compacted.value)
               ? { code: compacted.value.code }
               : {}),
@@ -411,9 +438,13 @@ export function createAgentToolExecutor(
           const timedOut = details.code === "timeout";
           options.onEvent?.({
             type: timedOut ? "timeout" : "failed",
+            toolCallId,
             toolName,
             attempt,
             code: details.code,
+            durationMs: Math.max(0, Date.now() - attemptStartedAt),
+            elapsedMs: Math.max(0, Date.now() - callStartedAt),
+            retries: attempt - 1,
           });
           const retryable =
             details.retryable &&
@@ -425,10 +456,14 @@ export function createAgentToolExecutor(
             ) + Math.floor(random() * jitterMs);
             options.onEvent?.({
               type: "retry",
+              toolCallId,
               toolName,
               attempt,
               delayMs,
               code: details.code,
+              durationMs: Math.max(0, Date.now() - attemptStartedAt),
+              elapsedMs: Math.max(0, Date.now() - callStartedAt),
+              retries: attempt,
             });
             await wait(delayMs, executionOptions.signal);
             continue;

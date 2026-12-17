@@ -273,34 +273,34 @@ export function createChatTools(
     get_time: tool({
       description: "Get the current system timestamp in ISO 8601 format.",
       inputSchema: timeInputSchema,
-      execute: async (_input, { abortSignal }) =>
+      execute: async (_input, { abortSignal, toolCallId }) =>
         executeTool(
           "get_time",
           {},
           () => getCurrentTime(),
-          { signal: abortSignal },
+          { signal: abortSignal, toolCallId },
         ),
     }),
     calculator: tool({
       description: "Evaluate a basic arithmetic expression.",
       inputSchema: calculatorInputSchema,
-      execute: async ({ expression }, { abortSignal }) =>
+      execute: async ({ expression }, { abortSignal, toolCallId }) =>
         executeTool(
           "calculator",
           { expression },
           () => calculate(expression),
-          { signal: abortSignal },
+          { signal: abortSignal, toolCallId },
         ),
     }),
     search_notes: tool({
       description: "Search the local hardcoded notes dictionary.",
       inputSchema: searchNotesInputSchema,
-      execute: async ({ query }, { abortSignal }) =>
+      execute: async ({ query }, { abortSignal, toolCallId }) =>
         executeTool(
           "search_notes",
           { query },
           () => searchNotes(query),
-          { signal: abortSignal },
+          { signal: abortSignal, toolCallId },
         ),
     }),
     search_docs: tool({
@@ -311,7 +311,7 @@ export function createChatTools(
             top_k: z.number().int().min(1).max(5).default(5),
           })
         : searchDocsInputSchema,
-      execute: async ({ query, top_k }, { abortSignal }) =>
+      execute: async ({ query, top_k }, { abortSignal, toolCallId }) =>
         executeTool(
           "search_docs",
           { query, top_k },
@@ -348,13 +348,13 @@ export function createChatTools(
               });
             }
           },
-          { signal: abortSignal, maxRetries: 0 },
+          { signal: abortSignal, maxRetries: 0, toolCallId },
         ),
     }),
     get_weather: tool({
       description: "Get current weather for a city using OpenWeather.",
       inputSchema: weatherInputSchema,
-      execute: async ({ location, units }, { abortSignal }) => {
+      execute: async ({ location, units }, { abortSignal, toolCallId }) => {
         const result = await executeTool(
           "get_weather",
           { location, units },
@@ -375,7 +375,7 @@ export function createChatTools(
             );
             return weather;
           },
-          { signal: abortSignal },
+          { signal: abortSignal, toolCallId },
         );
         return result;
       },
@@ -384,7 +384,7 @@ export function createChatTools(
       description:
         "Summarize recent token usage and response latency for this chat from the app's local runtime logs.",
       inputSchema: usageInputSchema,
-      execute: async ({ limit }, { abortSignal }) =>
+      execute: async ({ limit }, { abortSignal, toolCallId }) =>
         executeTool("get_recent_usage", { limit }, async () => {
           if (process.env.NODE_ENV !== "development") {
             return {
@@ -420,52 +420,52 @@ export function createChatTools(
             requests,
             storage: "development in-memory runtime logs",
           };
-        }, { signal: abortSignal }),
+        }, { signal: abortSignal, toolCallId }),
     }),
     search_refund_policy: tool({
       description: "Search the demo refund policy before making a refund decision.",
       inputSchema: refundPolicyInputSchema,
-      execute: async ({ query }, { abortSignal }) =>
+      execute: async ({ query }, { abortSignal, toolCallId }) =>
         executeTool(
           "search_refund_policy",
           { query },
           () => searchRefundPolicy(query),
-          { signal: abortSignal },
+          { signal: abortSignal, toolCallId },
         ),
     }),
     get_order_details: tool({
       description: "Fetch details for a demo order.",
       inputSchema: orderInputSchema,
-      execute: async ({ orderId }, { abortSignal }) =>
+      execute: async ({ orderId }, { abortSignal, toolCallId }) =>
         executeTool(
           "get_order_details",
           { orderId },
           () => getOrderDetails(orderId, orderStore, options.approvalTransaction),
-          { signal: abortSignal },
+          { signal: abortSignal, toolCallId },
         ),
     }),
     get_record: tool({
       description:
         "Read one demo order record.",
       inputSchema: recordInputSchema,
-      execute: async ({ record_id }, { abortSignal }) =>
+      execute: async ({ record_id }, { abortSignal, toolCallId }) =>
         executeTool(
           "get_record",
           { record_id },
           () => getRecord(record_id, orderStore, options.approvalTransaction),
-          { signal: abortSignal },
+          { signal: abortSignal, toolCallId },
         ),
     }),
     list_records: tool({
       description:
         "List demo order records, optionally filtered by status.",
       inputSchema: listRecordsInputSchema,
-      execute: async ({ status }, { abortSignal }) =>
+      execute: async ({ status }, { abortSignal, toolCallId }) =>
         executeTool(
           "list_records",
           { status },
           () => listRecords(status, orderStore, options.approvalTransaction),
-          { signal: abortSignal },
+          { signal: abortSignal, toolCallId },
         ),
     }),
     update_record: tool({
@@ -529,7 +529,7 @@ export function createChatTools(
               ? { ok: false as const, error: "This update requires an approval.", code: "approval-required" }
               : result;
           },
-          { signal: abortSignal, maxRetries: 0 },
+          { signal: abortSignal, maxRetries: 0, toolCallId },
         );
       },
     }),
@@ -538,19 +538,19 @@ export function createChatTools(
         "Simulate a refund for an eligible demo order. This action always requires human approval and never issues a real payment.",
       inputSchema: refundInputSchema,
       needsApproval: requiresChatToolApproval("refund_order"),
-      execute: async ({ orderId, amount }, { abortSignal }) =>
+      execute: async ({ orderId, amount }, { abortSignal, toolCallId }) =>
         executeTool(
           "refund_order",
           { orderId, amount },
           () => simulateRefund(orderId, amount, orderStore, options.approvalTransaction),
-          { signal: abortSignal, maxRetries: 0 },
+          { signal: abortSignal, maxRetries: 0, toolCallId },
         ),
     }),
     report_tool_error: tool({
       description:
         "Return a bounded tool-call correction to the model. This tool performs no external action.",
       inputSchema: toolCallErrorInputSchema,
-      execute: async ({ message, exhausted }, { abortSignal }) =>
+      execute: async ({ message, exhausted }, { abortSignal, toolCallId }) =>
         executeTool(
           "report_tool_error",
           { message, exhausted },
@@ -562,7 +562,7 @@ export function createChatTools(
             code: "invalid-tool-call",
             retryable: false,
           }),
-          { signal: abortSignal, maxRetries: 0 },
+          { signal: abortSignal, maxRetries: 0, toolCallId },
         ),
     }),
   };

@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { McpServer } from "@modelcontextprotocol/server";
 import { retrieveDocumentChunksWithTrace } from "../../lib/rag/retrieve";
+import { withRequestTrace } from "../../lib/request-traces";
 import {
   searchDocsInputSchema,
   searchDocsOutputSchema,
@@ -25,7 +26,7 @@ export function registerSearchDocsTool(
       outputSchema: searchDocsOutputSchema,
       annotations: { readOnlyHint: true },
     },
-    async ({ query, top_k }: SearchDocsInput) => {
+    async ({ query, top_k }: SearchDocsInput) => withRequestTrace("", userId, async () => {
       const { chunks } = await searchDocuments({
         userId,
         query,
@@ -47,6 +48,6 @@ export function registerSearchDocsTool(
         structuredContent: output,
         content: [{ type: "text", text: JSON.stringify(output, null, 2) }],
       };
-    },
+    }),
   );
 }

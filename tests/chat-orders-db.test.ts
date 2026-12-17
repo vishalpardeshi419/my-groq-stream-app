@@ -30,6 +30,8 @@ resolver._resolveFilename = function (request, ...rest) {
 let POST: typeof import("../app/api/chat/route").POST;
 let GET: typeof import("../app/api/chat/route").GET;
 let DELETE: typeof import("../app/api/chat/route").DELETE;
+let GET_TRACES: typeof import("../app/api/traces/route").GET;
+let DELETE_TRACES: typeof import("../app/api/traces/route").DELETE;
 
 const pool = getDatabasePool();
 const TEST_USER = "chat-db-test-owner";
@@ -74,21 +76,53 @@ function answerModel(text: string) {
   return new MockLanguageModelV4({ doStream: async () => answerStream(text) });
 }
 
-async function post(body: unknown, model = modelFor([]), orderStore?: OrderStore) {
+async function post(
+  body: unknown,
+  model = modelFor([]),
+  orderStore?: OrderStore,
+  retrievalDelayMs = 0,
+  retrievalError?: Error,
+  retrievalChunks: Array<{
+    chunk_id: string;
+    document_id: string;
+    source_file: string;
+    page_number: number | null;
+    section_title: string | null;
+    content: string;
+    token_count: number;
+    similarity: number;
+    hybrid_score?: number;
+  }> = [],
+) {
   return withChatTestOverrides({
     model,
     orderStore,
-    retrieve: async ({ query }) => ({
-      chunks: [],
-      trace: createRetrievalTrace({
-        originalQuery: query,
-        searchQuery: query,
-        queryRewritten: false,
-        rerankingEnabled: false,
-        searchTrace: { vectorCandidates: [], keywordCandidates: [], fusedCandidates: [] },
-        finalChunks: [],
-      }),
-    }),
+    retrieve: async ({ query }) => {
+      if (retrievalDelayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, retrievalDelayMs));
+      }
+      if (retrievalError) throw retrievalError;
+      return {
+        chunks: retrievalChunks,
+        trace: createRetrievalTrace({
+          originalQuery: query,
+          searchQuery: query,
+          queryRewritten: false,
+          rerankingEnabled: false,
+          searchTrace: {
+            vectorCandidates: retrievalChunks.map((chunk, index) => ({ rank: index + 1, chunk })),
+            keywordCandidates: [],
+            fusedCandidates: retrievalChunks.map((chunk, index) => ({
+              ...chunk,
+              hybrid_score: chunk.hybrid_score ?? 0.1,
+              vector_rank: index + 1,
+              keyword_rank: null,
+            })),
+          },
+          finalChunks: retrievalChunks,
+        }),
+      };
+    },
   }, async () => {
     const response = await POST(new Request("http://localhost/api/chat", {
       method: "POST",
@@ -100,6 +134,7 @@ async function post(body: unknown, model = modelFor([]), orderStore?: OrderStore
 }
 
 async function cleanup() {
+  await pool.query("DELETE FROM request_traces");
   await pool.query("DELETE FROM chat_agent_sessions");
   await pool.query("DELETE FROM order_approval_executions");
   await pool.query("DELETE FROM orders");
@@ -141,6 +176,7 @@ async function order() {
 test("actual chat route persists approval decisions and order updates", async (t) => {
   try {
     ({ POST, GET, DELETE } = await import("../app/api/chat/route"));
+    ({ GET: GET_TRACES, DELETE: DELETE_TRACES } = await import("../app/api/traces/route"));
     const { auth } = await import("../lib/auth");
     resolver._resolveFilename = originalResolve;
     let signedInUserId: string | null = TEST_USER;
@@ -153,11 +189,214 @@ test("actual chat route persists approval decisions and order updates", async (t
         `SELECT EXISTS (SELECT 1 FROM chat_agent_sessions) AS chats,
                 EXISTS (SELECT 1 FROM order_approval_executions) AS approvals,
                 EXISTS (SELECT 1 FROM orders) AS orders,
+                EXISTS (SELECT 1 FROM request_traces) AS traces,
                 EXISTS (SELECT 1 FROM "user" WHERE id = ANY($1::text[])) AS users`,
         [[TEST_USER, OTHER_USER]],
       );
-      assert.deepEqual(rows[0], { chats: false, approvals: false, orders: false, users: false });
+      assert.deepEqual(rows[0], { chats: false, approvals: false, orders: false, traces: false, users: false });
     });
+    await t.test("request traces persist metadata, survive route restarts, and stay owner scoped", async () => {
+      await reset();
+      process.env.TRACE_MODEL_PRICES = JSON.stringify({
+        "groq:openai/gpt-oss-120b": { input: 1, output: 2 },
+      });
+      try {
+        const chatId = randomUUID();
+        for (let index = 0; index < 5; index += 1) {
+          const response = await post({
+            chatId, generalMode: true,
+            message: { id: randomUUID(), role: "user", parts: [{ type: "text", text: `Question ${index}` }] },
+          }, answerModel(`Answer ${index}.`), undefined, 25);
+          if (response.status !== 200) {
+            throw new Error(`Trace test request ${index} returned ${response.status}: ${response.body.slice(0, 500)}`);
+          }
+        }
+        const first = await pool.query(
+          `SELECT request_id, question, intent, answer_path, sub_queries,
+                  chunks, tool_calls, input_tokens, output_tokens,
+                  total_latency_ms, planning_latency_ms, retrieval_latency_ms,
+                  model_latency_ms, outcome, estimated_cost_usd,
+                  planning_model_ms, retrieval_model_ms, answer_model_ms,
+                  embedding_ms, vector_search_ms, keyword_search_ms, rrf_ms,
+                  reranking_ms, time_to_first_token_ms, answer_stream_ms,
+                  stage_metrics
+           FROM request_traces WHERE user_id = $1`,
+          [TEST_USER],
+        );
+        assert.equal(first.rowCount, 5);
+        for (const trace of first.rows) {
+          assert.match(trace.question, /Question \d/);
+          assert.equal(trace.outcome, "answered");
+          assert.equal(Array.isArray(trace.sub_queries), true);
+          assert.equal(Array.isArray(trace.chunks), true);
+          assert.equal(Array.isArray(trace.tool_calls), true);
+          assert.ok(Number(trace.retrieval_latency_ms) >= 20);
+          assert.equal(typeof trace.stage_metrics, "object");
+          assert.equal(
+            trace.stage_metrics.planning?.state,
+            "measured",
+          );
+        }
+        const traceId = first.rows[0].request_id;
+        const listing = await GET_TRACES(new Request("http://localhost/api/traces?sort=slowest"));
+        if (listing.status !== 200) throw new Error(`Trace listing returned ${listing.status}: ${await listing.text()}`);
+        const listed = await listing.json() as { summary: { total: number }; traces: unknown[] };
+        assert.equal(listed.summary.total, 5);
+        assert.equal(listed.traces.length, 5);
+        signedInUserId = OTHER_USER;
+        const forbidden = await GET_TRACES(new Request(`http://localhost/api/traces?traceId=${traceId}`));
+        assert.equal(forbidden.status, 404);
+        signedInUserId = null;
+        assert.equal((await GET_TRACES(new Request("http://localhost/api/traces"))).status, 401);
+        signedInUserId = TEST_USER;
+        const detail = await GET_TRACES(new Request(`http://localhost/api/traces?traceId=${traceId}`));
+        if (detail.status !== 200) throw new Error(`Trace detail returned ${detail.status}: ${await detail.text()}`);
+        const detailBody = await detail.json() as { trace: { request_id: string } };
+        assert.equal(detailBody.trace.request_id, traceId);
+      } finally {
+        delete process.env.TRACE_MODEL_PRICES;
+      }
+    });
+
+    await t.test("clear traces deletes only the signed-in owner's traces", async () => {
+      await reset();
+      const ownerTraceId = randomUUID();
+      const otherTraceId = randomUUID();
+      await pool.query(
+        `INSERT INTO request_traces
+          (request_id, user_id, question, sub_queries, chunks, tool_calls,
+           total_latency_ms, outcome, started_at, finished_at)
+         VALUES
+          ($1, $2, 'Owner trace', '[]'::jsonb, '[]'::jsonb, '[]'::jsonb, 10, 'answered', now(), now()),
+          ($3, $4, 'Other trace', '[]'::jsonb, '[]'::jsonb, '[]'::jsonb, 10, 'answered', now(), now())`,
+        [ownerTraceId, TEST_USER, otherTraceId, OTHER_USER],
+      );
+
+      signedInUserId = null;
+      const unauthorized = await DELETE_TRACES(new Request("http://localhost/api/traces", { method: "DELETE" }));
+      assert.equal(unauthorized.status, 401);
+
+      signedInUserId = TEST_USER;
+      const cleared = await DELETE_TRACES(new Request("http://localhost/api/traces", { method: "DELETE" }));
+      assert.equal(cleared.status, 200);
+      assert.deepEqual(await cleared.json(), { cleared: 1 });
+
+      const remaining = await pool.query(
+        "SELECT request_id, user_id FROM request_traces",
+      );
+      assert.equal(remaining.rowCount, 1);
+      assert.equal(remaining.rows[0].request_id, otherTraceId);
+      assert.equal(remaining.rows[0].user_id, OTHER_USER);
+    });
+
+    await t.test("successful retrieval persists chunk metadata and async retrieval duration", async () => {
+      await reset();
+      const chatId = randomUUID();
+      const chunk = {
+        chunk_id: "chunk-comparison",
+        document_id: "document-js",
+        source_file: "js-intro.pdf",
+        page_number: 7,
+        section_title: "Comparison operators",
+        content: "JavaScript uses == and === for comparisons.",
+        token_count: 12,
+        similarity: 0.82,
+        hybrid_score: 0.032,
+      };
+      const response = await post({
+        chatId,
+        generalMode: false,
+        message: {
+          id: randomUUID(),
+          role: "user",
+          parts: [{ type: "text", text: "What are JavaScript comparison operators?" }],
+        },
+      }, answerModel("Use == and === for comparisons [1]."), undefined, 25, undefined, [chunk]);
+      assert.equal(response.status, 200, response.body);
+      const trace = await pool.query(
+        `SELECT chunks, retrieval_latency_ms, outcome
+         FROM request_traces WHERE user_id = $1`,
+        [TEST_USER],
+      );
+      assert.equal(trace.rowCount, 1);
+      assert.equal(trace.rows[0].outcome, "answered");
+      assert.ok(Number(trace.rows[0].retrieval_latency_ms) >= 20);
+      assert.equal(trace.rows[0].chunks[0].chunkId, "chunk-comparison");
+      assert.equal(trace.rows[0].chunks[0].pageNumber, 7);
+      assert.equal(typeof trace.rows[0].chunks[0].score, "number");
+    });
+
+    await t.test("empty retrieval persists a non-negative measured duration", async () => {
+      await reset();
+      const chatId = randomUUID();
+      const response = await post({
+        chatId,
+        generalMode: true,
+        message: {
+          id: randomUUID(),
+          role: "user",
+          parts: [{ type: "text", text: "A question without matching chunks" }],
+        },
+      }, answerModel("The answer is not in the document."), undefined, 25);
+      assert.equal(response.status, 200, response.body);
+      const trace = await pool.query(
+        "SELECT retrieval_latency_ms, chunks, outcome FROM request_traces WHERE user_id = $1",
+        [TEST_USER],
+      );
+      assert.equal(trace.rowCount, 1);
+      assert.equal(trace.rows[0].outcome, "answered");
+      assert.ok(Number(trace.rows[0].retrieval_latency_ms) >= 20);
+      assert.deepEqual(trace.rows[0].chunks, []);
+    });
+
+    await t.test("retrieval errors persist a measured service-error trace", async () => {
+      await reset();
+      const chatId = randomUUID();
+      const response = await post({
+        chatId,
+        generalMode: true,
+        message: {
+          id: randomUUID(),
+          role: "user",
+          parts: [{ type: "text", text: "Find the private document section" }],
+        },
+      }, answerModel("Must not run."), undefined, 25, new Error("private retrieval failure"));
+      assert.equal(response.status, 503, response.body);
+      const trace = await pool.query(
+        `SELECT question, outcome, retrieval_latency_ms
+         FROM request_traces WHERE user_id = $1`,
+        [TEST_USER],
+      );
+      assert.equal(trace.rowCount, 1);
+      assert.equal(trace.rows[0].outcome, "service-error");
+      assert.ok(Number(trace.rows[0].retrieval_latency_ms) >= 20);
+      assert.doesNotMatch(JSON.stringify(trace.rows[0]), /private retrieval failure/);
+    });
+
+    await t.test("a failed provider request stores a service-error outcome", async () => {
+      await reset();
+      const chatId = randomUUID();
+      const providerFailure = new MockLanguageModelV4({
+        doStream: async () => {
+          throw Object.assign(new Error("private provider failure"), { statusCode: 500 });
+        },
+      });
+      const response = await post({
+        chatId,
+        generalMode: true,
+        message: { id: randomUUID(), role: "user", parts: [{ type: "text", text: "Private question" }] },
+      }, providerFailure);
+      assert.equal(response.status, 200, response.body);
+      const trace = await pool.query(
+        "SELECT question, outcome FROM request_traces WHERE user_id = $1",
+        [TEST_USER],
+      );
+      assert.equal(trace.rowCount, 1);
+      assert.equal(trace.rows[0].question, "Private question");
+      assert.equal(trace.rows[0].outcome, "service-error");
+      assert.doesNotMatch(JSON.stringify(trace.rows[0]), /private provider failure/);
+    });
+
     await t.test("authentication protects old anonymous and owner-scoped chats", async () => {
       await reset();
       const oldId = randomUUID();

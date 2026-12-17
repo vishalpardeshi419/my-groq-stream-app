@@ -73,6 +73,10 @@ export async function runChatRoute(input: {
       };
   const runQuery = async (sql: string, params: unknown[] = []) => {
     const statement = sql.trim();
+    if (statement.startsWith("DELETE FROM request_traces") ||
+        statement.startsWith("INSERT INTO request_traces")) {
+      return { rows: [], rowCount: 1 };
+    }
     if (/^(BEGIN|COMMIT|ROLLBACK)$/.test(statement)) return { rows: [], rowCount: 0 };
     if (statement.startsWith("SELECT chat_id")) {
       assert.match(statement, /updated_at < now\(\) - \(\$3 \* interval '1 millisecond'\)/);

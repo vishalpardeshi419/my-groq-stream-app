@@ -217,6 +217,44 @@ test("retryable tool failures use exponential backoff and jitter", async () => {
   assert.equal(events.filter((event) => event === "retry").length, 2);
 });
 
+test("tool events include unique call IDs and terminal durations", async () => {
+  const events: Array<{
+    type: string;
+    toolCallId: string;
+    toolName: string;
+    attempt: number;
+    durationMs?: number;
+    elapsedMs?: number;
+    retries?: number;
+  }> = [];
+  const executeTool = createAgentToolExecutor(() => {}, {
+    sleep: async () => {},
+    onEvent: (event) => events.push(event),
+  });
+
+  await Promise.all([
+    executeTool("get_weather", { location: "Mumbai" }, async () => {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      return { ok: true, location: "Mumbai" };
+    }, { toolCallId: "weather-mumbai" }),
+    executeTool("get_weather", { location: "Delhi" }, async () => {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      return { ok: true, location: "Delhi" };
+    }, { toolCallId: "weather-delhi" }),
+  ]);
+
+  const terminals = events.filter((event) =>
+    event.type === "completed" || event.type === "failed" ||
+    event.type === "timeout");
+  assert.equal(terminals.length, 2);
+  assert.equal(new Set(terminals.map((event) => event.toolCallId)).size, 2);
+  for (const terminal of terminals) {
+    assert.equal(typeof terminal.durationMs, "number");
+    assert.ok((terminal.durationMs ?? -1) >= 0);
+    assert.equal(typeof terminal.elapsedMs, "number");
+  }
+});
+
 test("non-retryable failures are not retried", async () => {
   const { executeTool } = createExecutor();
   let executions = 0;

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { fuseRankedChunks } from "../lib/rag/hybrid-search";
+import { searchRagChunksWithTrace } from "../lib/rag/search";
 import {
   ChunkSizeCache,
   createEvaluationPacer,
@@ -26,6 +27,7 @@ import {
   determineAnswerPath,
   DOCUMENT_RELEVANCE_THRESHOLD,
   evaluateGroundedSubQueries,
+  hasSufficientDocumentEvidence,
   isDocumentRelevant,
   mergeGroundedChunks,
   shouldUseGeneralFallback,
@@ -36,6 +38,61 @@ type EvalChunk = {
   content: string;
 };
 
+test("retrieved JavaScript context is insufficient evidence for Python", () => {
+  const javascriptChunks = [{
+    chunk_id: "javascript-1",
+    page_number: 1,
+    similarity: 0.597,
+    hybrid_score: 0.031,
+    content: "JavaScript fundamentals include variables, functions, closures, and operators.",
+  }];
+  const evaluation = evaluateGroundedSubQueries([{
+    query: "What is Python?",
+    candidates: javascriptChunks,
+  }], 5);
+
+  assert.equal(hasSufficientDocumentEvidence("What is Python?", javascriptChunks), false);
+  assert.deepEqual(evaluation.coveredSubQueries, []);
+  assert.deepEqual(evaluation.uncoveredSubQueries, ["What is Python?"]);
+  assert.deepEqual(evaluation.chunks, []);
+});
+
+test("retrieved JavaScript context covers JavaScript basics", () => {
+  const javascriptChunks = [{
+    chunk_id: "javascript-1",
+    page_number: 1,
+    similarity: 0.75,
+    hybrid_score: 0.04,
+    content: "JavaScript basics cover variables, functions, loops, and operators.",
+  }];
+  const evaluation = evaluateGroundedSubQueries([{
+    query: "Explain JavaScript basics",
+    candidates: javascriptChunks,
+  }], 5);
+
+  assert.equal(hasSufficientDocumentEvidence("Explain JavaScript basics", javascriptChunks), true);
+  assert.deepEqual(evaluation.coveredSubQueries, ["Explain JavaScript basics"]);
+  assert.deepEqual(evaluation.chunks.map((chunk) => chunk.chunk_id), ["javascript-1"]);
+});
+
+test("retrieved unrelated content does not answer a related programming question", () => {
+  const javascriptChunks = [{
+    chunk_id: "javascript-1",
+    page_number: 3,
+    similarity: 0.68,
+    hybrid_score: 0.03,
+    content: "JavaScript hoisting moves declarations in the current scope.",
+  }];
+  const evaluation = evaluateGroundedSubQueries([{
+    query: "What is a closure?",
+    candidates: javascriptChunks,
+  }], 5);
+
+  assert.equal(hasSufficientDocumentEvidence("What is a closure?", javascriptChunks), false);
+  assert.deepEqual(evaluation.coveredSubQueries, []);
+  assert.deepEqual(evaluation.uncoveredSubQueries, ["What is a closure?"]);
+});
+
 type RetrievalCase = {
   name: string;
   expectedChunkId: string;
@@ -43,6 +100,55 @@ type RetrievalCase = {
   vectorResults: EvalChunk[];
   keywordResults: EvalChunk[];
 };
+
+test("hybrid search reports independent concurrent vector and keyword timings", async () => {
+  const pool = {
+    async query(sql: string) {
+      if (sql.includes("FROM rag_chunks AS chunks") &&
+          sql.includes("ts_rank_cd")) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        return {
+          rows: [{
+            chunk_id: "keyword",
+            document_id: "doc",
+            source_file: "doc.pdf",
+            page_number: 2,
+            section_title: null,
+            content: "keyword result",
+            token_count: 3,
+            similarity: 0.7,
+            keyword_score: 0.8,
+          }],
+        };
+      }
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      return {
+        rows: [{
+          chunk_id: "vector",
+          document_id: "doc",
+          source_file: "doc.pdf",
+          page_number: 1,
+          section_title: null,
+          content: "vector result",
+          token_count: 3,
+          similarity: 0.9,
+        }],
+      };
+    },
+  };
+  const result = await searchRagChunksWithTrace(pool as never, {
+    userId: "user",
+    query: "comparison",
+    embedding: [0.1, 0.2],
+    topK: 5,
+  });
+  assert.equal(result.trace.timings?.vectorSearchState, "measured");
+  assert.equal(result.trace.timings?.keywordSearchState, "measured");
+  assert.equal(result.trace.timings?.rrfState, "measured");
+  assert.ok((result.trace.timings?.vectorSearchMs ?? 0) >= 10);
+  assert.ok((result.trace.timings?.keywordSearchMs ?? 0) >= 3);
+  assert.ok((result.trace.timings?.rrfMs ?? 0) >= 0);
+});
 
 function chunk(chunkId: string, content: string): EvalChunk {
   return { chunk_id: chunkId, content };

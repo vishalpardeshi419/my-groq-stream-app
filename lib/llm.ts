@@ -4,6 +4,7 @@ import { streamText, wrapLanguageModel } from "ai";
 import type { LanguageModelMiddleware } from "ai";
 import { randomUUID } from "node:crypto";
 import { getChatTestOverrides } from "@/lib/chat-test-context";
+import { estimateLlmCost, recordRequestTraceEvent } from "@/lib/request-traces";
 import {
   storeRuntimeLog,
   type RuntimeLogEntry,
@@ -30,6 +31,7 @@ type StreamLlmOptions = Omit<
   beforeProviderRequest?: () => Promise<void>;
   onProviderRetry?: (attempt: number, delayMs: number) => void;
   getStepDiagnostics?: () => ProviderStepDiagnostics;
+  modelPurpose?: "planning" | "retrieval" | "answer";
 };
 
 export type ProviderStepDiagnostics = {
@@ -514,13 +516,18 @@ function createResilientModel({
 export function logStructuredEvent(
   event: string,
   details: Record<string, unknown>,
+  _traceContent?: Record<string, unknown>,
 ) {
+  void _traceContent;
+  const traceId = typeof details.requestId === "string" ? details.requestId : undefined;
   const entry: RuntimeLogEntry = {
     id: randomUUID(),
     timestamp: new Date().toISOString(),
     event,
     ...details,
+    ...(traceId ? { traceId } : {}),
   };
+  recordRequestTraceEvent(entry);
   storeRuntimeLog(entry);
   console.info(JSON.stringify(entry));
 }
@@ -553,9 +560,14 @@ export function streamLlm({
   beforeProviderRequest,
   onProviderRetry,
   getStepDiagnostics,
+  modelPurpose = "answer",
   ...options
 }: StreamLlmOptions) {
   const startedAt = Date.now();
+  const callId = randomUUID();
+  let partialResponse = "";
+  let partialResponseTruncated = false;
+  let timeToFirstTokenMs: number | null = null;
   let activeProvider = "groq";
   let activeModel = MODEL_ID;
   const model = getChatTestOverrides()?.model ?? createResilientModel({
@@ -571,6 +583,7 @@ export function streamLlm({
       activeProvider = "openai";
       activeModel = FALLBACK_MODEL_ID;
       logStructuredEvent("llm.provider.fallback", {
+        callId,
         requestId,
         chatId,
         primaryProvider: "groq",
@@ -588,8 +601,10 @@ export function streamLlm({
   });
 
   logStructuredEvent("llm.request.started", {
+    callId,
     requestId,
     chatId,
+    modelPurpose,
     provider: "groq",
     model: MODEL_ID,
     estimatedInputTokens,
@@ -602,7 +617,7 @@ export function streamLlm({
         ? message.content
         : summarizeValue(JSON.stringify(message.content)),
     })),
-  });
+  }, { system, messages });
 
   return streamText({
     ...options,
@@ -612,16 +627,34 @@ export function streamLlm({
     system,
     messages: messages ?? [],
     onChunk: async ({ chunk }) => {
-      if (chunk.type === "tool-call") {
+      if (chunk.type === "text-delta") {
+        if (timeToFirstTokenMs === null) {
+          timeToFirstTokenMs = Math.max(0, Date.now() - startedAt);
+          logStructuredEvent("llm.time_to_first_token", {
+            callId,
+            requestId,
+            chatId,
+            modelPurpose,
+            timeToFirstTokenMs,
+          });
+        }
+      }
+      if (chunk.type === "text-delta" && process.env.TRACE_CAPTURE_CONTENT === "true") {
+        const remaining = Math.max(0, 100_000 - partialResponse.length);
+        partialResponse += chunk.text.slice(0, remaining);
+        if (chunk.text.length > remaining) partialResponseTruncated = true;
+      } else if (chunk.type === "tool-call") {
         logStructuredEvent("llm.tool.call", {
+          callId,
           requestId,
           chatId,
           toolCallId: chunk.toolCallId,
           toolName: chunk.toolName,
           input: includeRawContent ? chunk.input : summarizeValue(chunk.input),
-        });
+        }, { input: chunk.input });
       } else if (chunk.type === "tool-result") {
         logStructuredEvent("llm.tool.result", {
+          callId,
           requestId,
           chatId,
           toolCallId: chunk.toolCallId,
@@ -629,9 +662,10 @@ export function streamLlm({
           output: includeRawContent
             ? chunk.output
             : summarizeValue(chunk.output),
-        });
+        }, { output: chunk.output });
       } else if (chunk.type === "tool-error") {
         logStructuredEvent("llm.tool.error", {
+          callId,
           requestId,
           chatId,
           toolCallId: chunk.toolCallId,
@@ -655,8 +689,11 @@ export function streamLlm({
         };
       });
       logStructuredEvent("agent.step.completed", {
+        callId,
         requestId,
         chatId,
+        provider: activeProvider,
+        model: activeModel,
         step: step.stepNumber + 1,
         tools: includeRawContent
           ? interactions
@@ -672,44 +709,68 @@ export function streamLlm({
         latencyMs: step.performance.stepTimeMs,
         inputTokens: step.usage.inputTokens ?? null,
         outputTokens: step.usage.outputTokens ?? null,
+        estimatedCostUsd: estimateLlmCost(
+          activeProvider,
+          activeModel,
+          step.usage.inputTokens,
+          step.usage.outputTokens,
+        ),
         totalTokens:
           (step.usage.inputTokens ?? 0) + (step.usage.outputTokens ?? 0),
-      });
+      }, { tools: interactions });
       await onStepEnd?.(step);
     },
     onFinish: async (result) => {
       logStructuredEvent("llm.response.completed", {
+        callId,
         requestId,
         chatId,
+        modelPurpose,
         provider: activeProvider,
         model: activeModel,
         latencyMs: Date.now() - startedAt,
+        timeToFirstTokenMs,
+        answerStreamMs: modelPurpose === "answer"
+          ? Math.max(0, Date.now() - startedAt)
+          : null,
         finishReason: result.finishReason,
         inputTokens: result.usage.inputTokens,
         outputTokens: result.usage.outputTokens,
         responseCharacters: result.text.length,
         ...(includeRawContent ? { response: result.text } : {}),
-      });
+      }, { response: result.text, streamedResponse: partialResponse, partialResponseTruncated });
       await onFinish?.(result);
     },
     onAbort: async (result) => {
       logStructuredEvent("llm.response.aborted", {
+        callId,
         requestId,
         chatId,
+        modelPurpose,
         provider: activeProvider,
         model: activeModel,
         latencyMs: Date.now() - startedAt,
+        timeToFirstTokenMs,
+        answerStreamMs: modelPurpose === "answer"
+          ? Math.max(0, Date.now() - startedAt)
+          : null,
         completedSteps: result.steps.length,
-      });
+      }, { partialResponse, partialResponseTruncated });
       await onAbort?.(result);
     },
     onError: async (result) => {
       logStructuredEvent("llm.response.failed", {
+        callId,
         requestId,
         chatId,
+        modelPurpose,
         provider: activeProvider,
         model: activeModel,
         latencyMs: Date.now() - startedAt,
+        timeToFirstTokenMs,
+        answerStreamMs: modelPurpose === "answer"
+          ? Math.max(0, Date.now() - startedAt)
+          : null,
         errorType:
           result.error instanceof Error
             ? result.error.name
@@ -718,7 +779,7 @@ export function streamLlm({
           result.error instanceof Error ? result.error.message : undefined,
         ...getProviderErrorDetails(result.error),
         ...getStepDiagnostics?.(),
-      });
+      }, { partialResponse, partialResponseTruncated });
       await onError?.(result);
     },
   });

@@ -8,7 +8,11 @@ import {
   PROVIDER_RATE_LIMIT_MESSAGE,
   isTransientProviderError,
   runWithProviderFallback,
+  streamLlm,
 } from "../lib/llm";
+import { MockLanguageModelV4, simulateReadableStream } from "ai/test";
+import { mock } from "node:test";
+import { withChatTestOverrides } from "../lib/chat-test-context";
 import { NO_DOCUMENT_ANSWER } from "../lib/rag/answer";
 
 test("provider retry classification limits fallback to transient failures", () => {
@@ -236,6 +240,64 @@ test("provider retries honor Retry-After and pace each attempted request", async
   assert.equal(primaryCalls, 2);
   assert.equal(beforeCallCount, 2);
   assert.deepEqual(waits, [2_000]);
+});
+
+test("answer streams emit a time-to-first-token event attributed to answer generation", async () => {
+  const env: Record<string, string | undefined> = process.env;
+  const previousNodeEnv = env.NODE_ENV;
+  env.NODE_ENV = "test";
+  try {
+  const logs: Record<string, unknown>[] = [];
+  mock.method(console, "info", (...args: unknown[]) => {
+    if (typeof args[0] === "string") {
+      const parsed = JSON.parse(args[0]) as unknown;
+      if (parsed && typeof parsed === "object") {
+        logs.push(parsed as Record<string, unknown>);
+      }
+    }
+  });
+  const model = new MockLanguageModelV4({
+    doStream: async () => ({
+      stream: simulateReadableStream({
+        chunks: [
+          { type: "stream-start" as const, warnings: [] },
+          { type: "text-start" as const, id: "answer" },
+          { type: "text-delta" as const, id: "answer", delta: "Hello" },
+          { type: "text-end" as const, id: "answer" },
+          {
+            type: "finish" as const,
+            usage: {
+              inputTokens: { total: 10, noCache: 10, cacheRead: 0, cacheWrite: 0 },
+              outputTokens: { total: 1, text: 1, reasoning: 0 },
+            },
+            finishReason: { unified: "stop" as const, raw: "stop" },
+          },
+        ],
+      }),
+    }),
+  });
+  await withChatTestOverrides({ model }, async () => {
+    const result = streamLlm({
+      requestId: "ttft-request",
+      chatId: "ttft-chat",
+      estimatedInputTokens: 10,
+      modelPurpose: "answer",
+      system: "Answer briefly.",
+      messages: [{ role: "user", content: "Hello" }],
+    });
+    let text = "";
+    for await (const delta of result.textStream) text += delta;
+    assert.equal(text, "Hello");
+  });
+  const ttft = logs.find((entry) => entry.event === "llm.time_to_first_token");
+  assert.ok(ttft);
+  assert.equal(ttft.modelPurpose, "answer");
+  assert.equal(typeof ttft.timeToFirstTokenMs, "number");
+  } finally {
+    mock.restoreAll();
+    if (previousNodeEnv === undefined) delete env.NODE_ENV;
+    else env.NODE_ENV = previousNodeEnv;
+  }
 });
 
 test("a long Retry-After fails fast without waiting or using fallback", async () => {

@@ -10,7 +10,81 @@ export type GroundedRankedChunk = {
 
 export type GroundedSearchChunk = GroundedRankedChunk & {
   page_number: number | null;
+  content?: string;
 };
+
+const COVERAGE_STOP_WORDS = new Set([
+  "a", "an", "and", "are", "as", "at", "be", "by", "can", "describe",
+  "difference", "differences", "do", "does", "explain", "for", "from",
+  "how", "is", "it", "its", "me", "of", "one", "please", "simple",
+  "tell", "the", "to", "what", "when", "where", "which", "with", "work",
+  "works", "basics", "example", "examples", "topic", "topics",
+  "statement", "keyword",
+]);
+
+function normalizeCoverageText(value: string) {
+  return value
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}_+\-*/=<>!&|]+/gu, " ");
+}
+
+function extractCoverageAnchors(query: string) {
+  const text = normalizeCoverageText(query);
+  const words = text
+    .match(/[\p{L}\p{N}_][\p{L}\p{N}_+-]*/gu)
+    ?.map((word) => word.replace(/^[+\-]+|[+\-]+$/g, ""))
+    .filter((word) =>
+      word.length >= 3 &&
+      !COVERAGE_STOP_WORDS.has(word),
+    ) ?? [];
+  const operators = text.match(/===|==|!=|=>|&&|\|\|/gu) ?? [];
+  return [...new Set([...words, ...operators])];
+}
+
+function contextContainsAnchor(context: string, anchor: string) {
+  if (context.includes(anchor)) return true;
+  if (anchor.endsWith("s") && anchor.length > 3) {
+    return context.includes(anchor.slice(0, -1));
+  }
+  if (anchor.length > 3) {
+    return context.includes(`${anchor}s`);
+  }
+  return false;
+}
+
+export function hasSufficientDocumentEvidence(
+  query: string,
+  candidates: GroundedSearchChunk[],
+) {
+  if (candidates.length === 0) return false;
+  const context = normalizeCoverageText(
+    candidates
+      .map((candidate) => candidate.content ?? "")
+      .join("\n"),
+  );
+  if (!context.trim()) return false;
+
+  const anchors = extractCoverageAnchors(query);
+  if (anchors.length === 0) return false;
+
+  const supportedAnchors = anchors.filter((anchor) =>
+    contextContainsAnchor(context, anchor),
+  );
+  if (supportedAnchors.length === 0) return false;
+
+  // At least one highly distinctive query anchor must be represented. Generic
+  // words are excluded, so JavaScript basics and Python remain distinguishable
+  // without adding a new similarity threshold.
+  const distinctiveAnchors = anchors.filter((anchor) =>
+    /^[^a-z]$/i.test(anchor) ||
+    anchor.length >= 4 ||
+    /^(===|==|!=|=>|&&|\|\|)$/.test(anchor),
+  );
+  return distinctiveAnchors.length === 0 ||
+    distinctiveAnchors.some((anchor) =>
+      contextContainsAnchor(context, anchor),
+    );
+}
 
 export type GroundedSubQueryResult<T extends GroundedSearchChunk> = {
   query: string;
@@ -124,12 +198,19 @@ export function evaluateGroundedSubQueries<T extends GroundedSearchChunk>(
     const relevantCandidates = candidates.filter((candidate) =>
       isDocumentRelevant(candidate.similarity),
     );
+    const evidenceCandidates = relevantCandidates.filter((candidate) =>
+      typeof candidate.content === "string",
+    );
+    const passedEvidence =
+      evidenceCandidates.length > 0
+        ? hasSufficientDocumentEvidence(query, evidenceCandidates)
+        : relevantCandidates.length > 0;
     return {
       query,
-      relevantCandidates,
+      relevantCandidates: passedEvidence ? relevantCandidates : [],
       diagnostic: {
         query,
-        passedThreshold: relevantCandidates.length > 0,
+        passedThreshold: passedEvidence,
         candidateCount: candidates.length,
         topCandidates: candidates.slice(0, 3).map((candidate, index) => ({
           rank: index + 1,

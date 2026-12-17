@@ -130,6 +130,7 @@ async function generateRagText(
     beforeProviderRequest?: () => Promise<void>;
     onProviderRetry?: (attempt: number, delayMs: number) => void;
   } = {},
+  modelPurpose: "planning" | "retrieval" | "answer" = "retrieval",
 ) {
   const result = streamLlm({
     requestId,
@@ -141,6 +142,7 @@ async function generateRagText(
     ...requestHooks,
     maxOutputTokens: 1_024,
     temperature: 0,
+    modelPurpose,
     providerOptions: {
       groq: { reasoningEffort: "low" },
     },
@@ -327,6 +329,7 @@ export async function planQuestionForRetrieval(
           requestId,
           options.signal,
           options,
+          "planning",
         );
     llmOutput = output;
     const parsed = parseQuestionDecomposition(output);
@@ -370,6 +373,7 @@ export async function rewriteQueryForRetrieval(
     requestId,
     options.signal,
     options,
+    "retrieval",
   );
   return parseRewrittenQuery(output);
 }
@@ -431,6 +435,7 @@ export async function rerankDocumentChunks<T extends RerankableChunk>(
     requestId,
     options.signal,
     options,
+    "retrieval",
   );
   const orderedIds = parseRerankOrder(
     output,

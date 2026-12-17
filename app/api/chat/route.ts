@@ -14,6 +14,7 @@ import { countTokens } from "gpt-tokenizer/model/gpt-oss-120b";
 import { z } from "zod";
 import { DatabaseError } from "pg";
 import { auth } from "@/lib/auth";
+import { deriveStageElapsedMs, withRequestTrace } from "@/lib/request-traces";
 import {
   getProviderErrorDetails,
   getProviderRetryAfterMs,
@@ -369,6 +370,8 @@ export async function POST(req: Request) {
     );
   }
 
+  const requestId = randomUUID();
+  return withRequestTrace(requestId, userId, async () => {
   let transitionRequest: SessionTransitionRequest;
   if (parsedBody.data.message !== undefined) {
     let messages: UIMessage[];
@@ -420,6 +423,14 @@ export async function POST(req: Request) {
           .trim()
       : "";
   const generalMode = parsedBody.data.generalMode === true;
+  const planningStartedAt = Date.now();
+  if (transitionRequest.type === "message") {
+    logStructuredEvent("chat.planning.started", {
+      requestId,
+      chatId,
+      originalQuestion: latestQuestion,
+    });
+  }
   const mixedDocumentWeatherQuestion =
     transitionRequest.type === "message"
       ? getMixedDocumentWeatherQuestion(latestQuestion)
@@ -429,14 +440,44 @@ export async function POST(req: Request) {
       ? classifyQuestionIntent(latestQuestion)
       : { intent: "ambiguous" as const, reason: "ambiguous" as const };
   const cleanedLatestQuestion = cleanQuestionForRetrieval(latestQuestion);
+  if (transitionRequest.type === "message" &&
+      mixedDocumentWeatherQuestion !== null) {
+    logStructuredEvent("chat.planning.completed", {
+      requestId,
+      chatId,
+      latencyMs: deriveStageElapsedMs(planningStartedAt),
+      intent: questionIntent.intent,
+      deferredForRetrieval: false,
+      mixedIntent: true,
+    });
+  }
   // Intent is the primary routing signal. Ambiguous questions prefer document
   // retrieval; retrieval failure must not silently convert them to general mode.
   let documentMode =
     transitionRequest.type === "message" &&
     shouldRetrieveDocuments(questionIntent.intent) &&
     mixedDocumentWeatherQuestion === null;
-  const requestId = randomUUID();
-  const startedAt = Date.now();
+  if (transitionRequest.type === "message" &&
+      !documentMode &&
+      mixedDocumentWeatherQuestion === null) {
+    logStructuredEvent("chat.planning.completed", {
+      requestId,
+      chatId,
+      latencyMs: deriveStageElapsedMs(planningStartedAt),
+      intent: questionIntent.intent,
+      deferredForRetrieval: false,
+    });
+    logStructuredEvent("chat.retrieval.skipped", {
+      requestId,
+      chatId,
+      reason: mixedDocumentWeatherQuestion
+        ? "mixed-intent-tool-routing"
+        : questionIntent.intent === "general"
+          ? "general-intent"
+          : "tool-or-conversational-request",
+    });
+  }
+  const startedAt = planningStartedAt;
   const requestedAt = new Date(startedAt).toISOString();
   if (transitionRequest.type === "message") {
     logStructuredEvent("chat.question.intent", {
@@ -544,6 +585,7 @@ export async function POST(req: Request) {
         );
       }
 
+      let retrievalStartedAt: number | null = null;
       try {
         const captured: {
           retrieval?: Awaited<ReturnType<typeof retrieveGroundedQuestionWithTrace>>;
@@ -557,6 +599,7 @@ export async function POST(req: Request) {
             const retrieval = await retrieveGroundedQuestionWithTrace({
               ...input,
               intent: questionIntent.intent,
+              planningStartedAtMs: planningStartedAt,
             });
             captured.retrieval = retrieval;
             return { chunks: retrieval.chunks };
@@ -564,11 +607,42 @@ export async function POST(req: Request) {
         }).search_docs;
         const toolInput = { query: parsedQuestion.data, top_k: 5 };
         if (!documentTool.execute) throw new Error("Document search tool is unavailable.");
+        retrievalStartedAt = Date.now();
         const toolOutput = await documentTool.execute(toolInput, {
           toolCallId: randomUUID(),
           messages: [],
           abortSignal: req.signal,
           context: {},
+        });
+        const retrievalLatencyMs = Math.max(
+          0,
+          Date.now() - retrievalStartedAt,
+        );
+        const retrievedChunks = (captured.retrieval?.trace.promptChunks ?? [])
+          .map((candidate) => {
+            const fused = captured.retrieval?.trace.fusedCandidates.find(
+              (item) => item.chunkId === candidate.chunkId,
+            );
+            const vector = captured.retrieval?.trace.vectorCandidates.find(
+              (item) => item.chunkId === candidate.chunkId,
+            );
+            return {
+              chunkId: candidate.chunkId,
+              pageNumber: candidate.pageNumber,
+              score:
+                fused?.rrfScore ??
+                fused?.similarity ??
+                vector?.similarity ??
+                null,
+            };
+          });
+        logStructuredEvent("chat.rag.retrieval.completed", {
+          requestId,
+          chatId,
+          latencyMs: retrievalLatencyMs,
+          retrievedChunkCount: captured.retrieval?.chunks.length ?? 0,
+          retrievedChunks,
+          status: captured.retrieval?.chunks.length ? "completed" : "empty",
         });
         getChatTestOverrides()?.onDocumentToolResult?.({
           tool: "search_docs",
@@ -623,6 +697,10 @@ export async function POST(req: Request) {
           documentSources = answerPrompt.sources;
         }
       } catch (error) {
+        const retrievalLatencyMs =
+          retrievalStartedAt === null
+            ? null
+            : Math.max(0, Date.now() - retrievalStartedAt);
         logStructuredEvent("chat.rag.retrieval.failed", {
           requestId,
           chatId,
@@ -630,7 +708,7 @@ export async function POST(req: Request) {
           cleanedQuestion: cleanedLatestQuestion,
           selectedMode: "error",
           status: "failed",
-          latencyMs: Date.now() - startedAt,
+          latencyMs: retrievalLatencyMs,
           errorType: error instanceof Error ? error.name : typeof error,
         });
         return Response.json(
@@ -1170,6 +1248,7 @@ export async function POST(req: Request) {
       const result = documentAbstain ? null : streamLlm({
         requestId,
         chatId,
+        modelPurpose: "answer",
         providerRetryBudgetMs: remainingWallClockMs,
         estimatedInputTokens,
         system: modelSystemPrompt,
@@ -1848,6 +1927,7 @@ export async function POST(req: Request) {
                   const retryResult = streamLlm({
                     requestId: retryRequestId,
                     chatId,
+                    modelPurpose: "answer",
                     providerRetryBudgetMs:
                       DOCUMENT_CITATION_RETRY_TIMEOUT_MS,
                     estimatedInputTokens: countTokens(
@@ -2011,6 +2091,7 @@ export async function POST(req: Request) {
               const fallbackResult = streamLlm({
                 requestId: randomUUID(),
                 chatId,
+                modelPurpose: "answer",
                 providerRetryBudgetMs: Math.max(
                   0,
                   startedAt + maxRunWallClockMs - Date.now(),
@@ -2398,4 +2479,5 @@ export async function POST(req: Request) {
   });
 
   return createUIMessageStreamResponse({ stream });
+  });
 }

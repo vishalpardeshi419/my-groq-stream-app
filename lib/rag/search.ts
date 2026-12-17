@@ -36,6 +36,14 @@ export type RagSearchTrace = {
     chunk: RagSearchChunk;
   }>;
   fusedCandidates: HybridRankedChunk<RagSearchChunk>[];
+  timings?: {
+    vectorSearchMs: number;
+    keywordSearchMs: number | null;
+    rrfMs: number;
+    vectorSearchState: "measured" | "unknown";
+    keywordSearchState: "measured" | "skipped" | "unknown";
+    rrfState: "measured" | "skipped" | "unknown";
+  };
 };
 
 export type KeywordSearchDiagnosticCandidate = {
@@ -205,12 +213,14 @@ export async function searchRagChunksWithTrace(
   const { resultCount, candidateLimit } = getSearchLimits(input);
   const vector = toVectorLiteral(input.embedding);
   if (input.strategy === "vector") {
+    const vectorStartedAt = Date.now();
     const vectorCandidates = await getVectorCandidates(
       queryExecutor,
       input,
       vector,
       candidateLimit,
     );
+    const vectorSearchMs = Math.max(0, Date.now() - vectorStartedAt);
     return {
       results: vectorCandidates.slice(0, resultCount),
       trace: {
@@ -220,10 +230,33 @@ export async function searchRagChunksWithTrace(
         })),
         keywordCandidates: [],
         fusedCandidates: [],
+        timings: {
+          vectorSearchMs,
+          keywordSearchMs: null,
+          rrfMs: 0,
+          vectorSearchState: "measured" as const,
+          keywordSearchState: "skipped" as const,
+          rrfState: "skipped" as const,
+        },
       },
     };
   }
 
+  const vectorStartedAt = Date.now();
+  const keywordStartedAt = Date.now();
+  let vectorSearchMs = 0;
+  let keywordSearchMs = 0;
+  const vectorPromise = getVectorCandidates(
+    queryExecutor,
+    input,
+    vector,
+    candidateLimit,
+  ).then(
+    (candidates) => {
+      vectorSearchMs = Math.max(0, Date.now() - vectorStartedAt);
+      return candidates;
+    },
+  );
   const keywordPromise = getKeywordCandidates(
     queryExecutor,
     input,
@@ -231,6 +264,7 @@ export async function searchRagChunksWithTrace(
     candidateLimit,
   ).then(
     (candidates) => {
+      keywordSearchMs = Math.max(0, Date.now() - keywordStartedAt);
       diagnostics?.onResults?.({
         query: input.query,
         queryWasEmpty: input.query.trim().length === 0,
@@ -255,18 +289,20 @@ export async function searchRagChunksWithTrace(
     },
   );
   const [vectorCandidates, keywordCandidates] = await Promise.all([
-    getVectorCandidates(queryExecutor, input, vector, candidateLimit),
+    vectorPromise,
     keywordPromise,
   ]);
   const vectorTrace = vectorCandidates.map((chunk, index) => ({
     rank: index + 1,
     chunk,
   }));
+  const rrfStartedAt = Date.now();
   const fusedCandidates = fuseRankedChunks(
     vectorCandidates,
     keywordCandidates.map(withoutKeywordScore),
     resultCount,
   );
+  const rrfMs = Math.max(0, Date.now() - rrfStartedAt);
 
   const trace: RagSearchTrace = {
     vectorCandidates: vectorTrace,
@@ -278,6 +314,14 @@ export async function searchRagChunksWithTrace(
       }),
     ),
     fusedCandidates,
+    timings: {
+      vectorSearchMs,
+      keywordSearchMs,
+      rrfMs,
+      vectorSearchState: "measured" as const,
+      keywordSearchState: "measured" as const,
+      rrfState: "measured" as const,
+    },
   };
 
   return { results: fusedCandidates, trace };

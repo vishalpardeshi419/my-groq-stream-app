@@ -2,6 +2,11 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { RuntimeLogEntry } from "@/lib/runtime-logs";
 import { groupRuntimeLogs } from "@/lib/runtime-log-groups";
+import {
+  deriveStageElapsedMs,
+  measurementState,
+  shouldRetrievalStageBeSkipped,
+} from "@/lib/request-traces";
 
 function log(
   id: string,
@@ -11,6 +16,34 @@ function log(
 ): RuntimeLogEntry {
   return { id, timestamp, event, ...properties };
 }
+
+test("planning elapsed time distinguishes zero and non-zero work", () => {
+  assert.equal(deriveStageElapsedMs(100, 100), 0);
+  assert.equal(deriveStageElapsedMs(100, 125), 25);
+  assert.equal(deriveStageElapsedMs(125, 100), 0);
+});
+
+test("stage states distinguish measured zero, skipped, and unknown", () => {
+  assert.deepEqual(measurementState("measured", 0), { state: "measured", ms: 0 });
+  assert.deepEqual(measurementState("measured", null), { state: "unknown", ms: null });
+  assert.deepEqual(measurementState("skipped", 1122), { state: "skipped", ms: null });
+  assert.deepEqual(measurementState("unknown", null), { state: "unknown", ms: null });
+});
+
+test("retrieval remains measured when child retrieval operations executed", () => {
+  assert.equal(shouldRetrievalStageBeSkipped({
+    retrievalMs: 1122,
+    embeddingState: "measured",
+    vectorSearchState: "measured",
+    keywordSearchState: "measured",
+  }), false);
+  assert.equal(shouldRetrievalStageBeSkipped({
+    retrievalMs: null,
+    embeddingState: "skipped",
+    vectorSearchState: "skipped",
+    keywordSearchState: "skipped",
+  }), true);
+});
 
 test("groups request events newest-first and keeps each request chronological", () => {
   const groups = groupRuntimeLogs([

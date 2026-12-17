@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { auth } from "@/lib/auth";
+import { withRequestTrace } from "@/lib/request-traces";
 import { RAG_MAX_SEARCH_RESULTS } from "@/lib/rag/constants";
 import { retrieveDocumentChunks } from "@/lib/rag/retrieve";
 
@@ -56,6 +57,7 @@ export async function POST(request: Request) {
     );
   }
 
+  return withRequestTrace("", userId, async () => {
   try {
     const results = await retrieveDocumentChunks({
       userId,
@@ -78,4 +80,5 @@ export async function POST(request: Request) {
       { status: 503 },
     );
   }
+  });
 }

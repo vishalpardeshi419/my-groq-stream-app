@@ -356,6 +356,35 @@ Prompt, message, tool input/output, and response contents are redacted by defaul
 
 The `/logs` page reads from a development-only in-memory buffer that retains the latest 500 events. Logs are cleared when the server restarts and are not available in production. The `get_recent_usage` tool reads token and latency metrics from this same buffer. Use a database or external log service if logs must persist across restarts or deployments.
 
+## Request traces
+
+Run `npm run db:migrate` to create the trace table, then sign in and open
+`/traces`. Chat, document-answer, document-search, and MCP `search_docs`
+requests retain a `request_traces` record in PostgreSQL under the authenticated
+or configured user. CLI evaluation calls remain in structured logs only. The dashboard
+shows each user's completed requests, p50/p95 wall-clock latency, error rate,
+and estimated costs, and can sort by latency or cost. Failed and cancelled
+requests are included; in-progress requests appear after their stream closes.
+
+`request_traces` is metadata-only: it stores the question, intent, answer path,
+sub-queries, chunk IDs/pages/scores, tool names/durations, token counts, stage
+latencies, outcome, and estimated cost. It never stores document text, API keys,
+prompts, tool arguments, or generated answers. The separate development
+`LLM_LOG_CONTENT` setting continues to control raw console logging only.
+
+Set `TRACE_MODEL_PRICES` to a JSON object keyed by `provider:model`, with
+`input` and `output` rates in USD per million tokens. For example:
+
+```env
+TRACE_MODEL_PRICES={"groq:openai/gpt-oss-120b":{"input":0.0,"output":0.0}}
+```
+
+Replace the example rates with current contract prices; zeros are not actual
+prices. Cost is calculated from reported per-step tokens, not invoices, and
+does not account for caching or other charges. Missing rates or usage, incomplete
+calls, retries, fallbacks, and truncated traces are shown as unavailable rather
+than a misleading complete total.
+
 ## Day 21 chaos testing
 
 The tool fault injector is disabled unless both `AGENT_FAULT_MODE` and a rate between `0` and `1` are set. Supported modes are `timeout`, `http-500`, and `bloated-output`. The provider injector uses `LLM_FAULT_MODE=http-500` or `rate-limit` with `LLM_FAULT_RATE`; a configured OpenAI key exercises cross-provider fallback. These switches are for controlled local tests only.

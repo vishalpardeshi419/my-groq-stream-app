@@ -18,6 +18,7 @@ import type {
   RetrievalTrace,
   RetrievalTraceCandidate,
 } from "./retrieval-trace";
+import { deriveStageElapsedMs } from "@/lib/request-traces";
 
 function mergeTraceCandidates(
   candidates: RetrievalTraceCandidate[][],
@@ -56,7 +57,9 @@ export async function retrieveGroundedQuestionWithTrace(input: {
   chatId?: string;
   intent?: QuestionIntent;
   signal?: AbortSignal;
+  planningStartedAtMs?: number;
 }) {
+  const planningStartedAtMs = input.planningStartedAtMs ?? Date.now();
   const plan = await planQuestionForRetrieval(input.query, {
     requestId: input.requestId,
     signal: input.signal,
@@ -79,6 +82,19 @@ export async function retrieveGroundedQuestionWithTrace(input: {
     fallback: plan.fallback,
     ...(plan.errorType ? { decompositionErrorType: plan.errorType } : {}),
     subQueries: plan.subQueries,
+  }, {
+    originalQuestion: plan.originalQuestion,
+    cleanedQuestion: plan.cleanedQuestion,
+    subQueries: plan.subQueries,
+    decompositionOutput: plan.llmOutput,
+  });
+  logStructuredEvent("chat.planning.completed", {
+    requestId: input.requestId,
+    ...(input.chatId ? { chatId: input.chatId } : {}),
+    latencyMs: deriveStageElapsedMs(planningStartedAtMs),
+    intent: input.intent ?? "ambiguous",
+    deferredForRetrieval: true,
+    decompositionAttempted: plan.decompositionAttempted,
   });
 
   const retrievalResults = await Promise.all(

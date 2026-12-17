@@ -46,6 +46,15 @@ export type RetrievalTrace = {
   fusedCandidates: RetrievalTraceCandidate[];
   promptChunks: PromptChunkSource[];
   promptContext: string;
+  timings?: {
+    embeddingMs: number | null;
+    embeddingState: "measured" | "skipped" | "unknown";
+    vectorSearchMs: number | null;
+    keywordSearchMs: number | null;
+    rrfMs: number | null;
+    rerankingMs: number | null;
+    rerankingState: "measured" | "skipped" | "unknown";
+  };
 };
 
 function chunkMetadata(chunk: RagSearchChunk) {
@@ -119,6 +128,15 @@ export function createRetrievalTrace(input: {
       sectionTitle: source.sectionTitle,
     })),
     promptContext: answerPrompt.context,
+    timings: {
+      embeddingMs: null,
+      embeddingState: "unknown",
+      vectorSearchMs: input.searchTrace.timings?.vectorSearchMs ?? null,
+      keywordSearchMs: input.searchTrace.timings?.keywordSearchMs ?? null,
+      rrfMs: input.searchTrace.timings?.rrfMs ?? null,
+      rerankingMs: null,
+      rerankingState: input.rerankingEnabled ? "unknown" : "skipped",
+    },
   };
 }
 
@@ -161,6 +179,18 @@ export function createRetrievalLogDetails(trace: RetrievalTrace) {
         keywordRank,
       }),
     ),
+    promptChunks: trace.promptChunks.map(({ chunkId, pageNumber }) => {
+      const candidate =
+        trace.fusedCandidates.find((item) => item.chunkId === chunkId) ??
+        trace.vectorCandidates.find((item) => item.chunkId === chunkId);
+      return {
+        chunkId,
+        pageNumber,
+        rrfScore: candidate?.rrfScore ?? null,
+        score: candidate?.similarity ?? null,
+      };
+    }),
     promptChunkIds: trace.promptChunks.map(({ chunkId }) => chunkId),
+    timings: trace.timings,
   };
 }

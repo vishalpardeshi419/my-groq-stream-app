@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { auth } from "@/lib/auth";
+import { withRequestTrace } from "@/lib/request-traces";
 import { logStructuredEvent } from "@/lib/llm";
 import {
   NO_DOCUMENT_ANSWER,
@@ -68,6 +69,7 @@ export async function POST(request: Request) {
     );
   }
 
+  return withRequestTrace("", userId, async () => {
   const requestId = randomUUID();
   let retrievalTrace: RetrievalTrace | undefined;
   let answerModelCalled = false;
@@ -172,4 +174,5 @@ export async function POST(request: Request) {
       { status: 503 },
     );
   }
+  });
 }

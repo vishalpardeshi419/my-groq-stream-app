@@ -31,6 +31,7 @@ const generateWithLlm: GenerateAnswerText = async (input) => {
     system: input.system,
     messages: [{ role: "user", content: input.question }],
     abortSignal: input.signal,
+    modelPurpose: "answer",
   });
   let answer = "";
   for await (const delta of result.textStream) answer += delta;

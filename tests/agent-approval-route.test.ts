@@ -144,6 +144,10 @@ function installHarness(row: SessionRow, signedInUserId: string | null) {
     if (/^(BEGIN|COMMIT|ROLLBACK)$/.test(statement)) {
       return { rows: [], rowCount: 0 };
     }
+    if (statement.startsWith("DELETE FROM request_traces") ||
+        statement.startsWith("INSERT INTO request_traces")) {
+      return { rows: [], rowCount: 1 };
+    }
     if (statement.startsWith("SELECT chat_id")) {
       return ownedBy(parameters[1], parameters[0])
         ? { rows: [state.row], rowCount: 1 }
