@@ -8,6 +8,7 @@ import type { RagSearchChunk } from "../lib/rag/search";
 import { createRetrievalTrace } from "../lib/rag/retrieval-trace";
 import { getChatTestOverrides, withChatTestOverrides } from "../lib/chat-test-context";
 import { getDatabasePool } from "../lib/database";
+import { STALE_CHAT_RUN_MS } from "../lib/chat-tool-config";
 
 type SessionRow = {
   chat_id: string;
@@ -17,6 +18,7 @@ type SessionRow = {
   step_count: number;
   run_token_count: number;
   status: string;
+  updated_at: number;
 };
 
 const CHAT_ID = "00000000-0000-4000-8000-000000000001";
@@ -30,6 +32,13 @@ export async function runChatRoute(input: {
   expectedStatus?: number;
   signal?: AbortSignal;
   maxRunWallClockMs?: number;
+  followUpQuestion?: string;
+  followUpRunningAgeMs?: number;
+  initialRunningAgeMs?: number;
+  databaseFailure?: (write: {
+    phase: "begin" | "checkpoint" | "release";
+    messages: UIMessage[];
+  }) => Error | undefined;
 }) {
   const moduleInternals = Module as unknown as {
     _resolveFilename: (request: string, ...rest: unknown[]) => string;
@@ -50,16 +59,35 @@ export async function runChatRoute(input: {
   }
 
   const userId = input.anonymous ? null : "evaluation-user";
-  let row: SessionRow | undefined;
+  let row: SessionRow | undefined = input.initialRunningAgeMs === undefined
+    ? undefined
+    : {
+        chat_id: CHAT_ID,
+        user_id: userId,
+        messages: [{ id: "stale-message", role: "user", parts: [{ type: "text", text: "Earlier question" }] }],
+        pending_tool_calls: [],
+        step_count: 0,
+        run_token_count: 0,
+        status: "running",
+        updated_at: Date.now() - input.initialRunningAgeMs,
+      };
   const runQuery = async (sql: string, params: unknown[] = []) => {
     const statement = sql.trim();
     if (/^(BEGIN|COMMIT|ROLLBACK)$/.test(statement)) return { rows: [], rowCount: 0 };
     if (statement.startsWith("SELECT chat_id")) {
+      assert.match(statement, /updated_at < now\(\) - \(\$3 \* interval '1 millisecond'\)/);
+      assert.equal(params[2], STALE_CHAT_RUN_MS);
       return row && params[0] === row.chat_id && (params[1] ?? null) === row.user_id
-        ? { rows: [row], rowCount: 1 }
+        ? { rows: [{ ...row, stale_running: row.status === "running" &&
+            Date.now() - row.updated_at > STALE_CHAT_RUN_MS }], rowCount: 1 }
         : { rows: [], rowCount: 0 };
     }
     if (statement.startsWith("INSERT INTO chat_agent_sessions")) {
+      const error = input.databaseFailure?.({
+        phase: "begin",
+        messages: JSON.parse(String(params[2])),
+      });
+      if (error) throw error;
       row = {
         chat_id: String(params[0]),
         user_id: params[1] === null ? null : String(params[1]),
@@ -68,12 +96,31 @@ export async function runChatRoute(input: {
         step_count: Number(params[3]),
         run_token_count: Number(params[4]),
         status: "running",
+        updated_at: Date.now(),
       };
       return { rows: [], rowCount: 1 };
     }
     if (statement.startsWith("UPDATE chat_agent_sessions") && row) {
+      if (sql.includes("SET status = 'ready'")) {
+        assert.match(statement, /messages->-1->>'id' = \$3/);
+        const error = input.databaseFailure?.({ phase: "release", messages: row.messages });
+        if (error) throw error;
+        if (row.status !== "running" || params[0] !== row.chat_id ||
+            (params[1] ?? null) !== row.user_id || row.messages.at(-1)?.id !== params[2]) {
+          return { rows: [], rowCount: 0 };
+        }
+        row = { ...row, status: "ready", updated_at: Date.now() };
+        return { rows: [], rowCount: 1 };
+      }
       if (sql.includes("pending_tool_calls = $3")) {
-        if (row.status !== "running" || params[0] !== row.chat_id || (params[6] ?? null) !== row.user_id) {
+        assert.match(statement, /messages->-1->>'id' = \$8/);
+        const error = input.databaseFailure?.({
+          phase: "checkpoint",
+          messages: JSON.parse(String(params[1])),
+        });
+        if (error) throw error;
+        if (row.status !== "running" || params[0] !== row.chat_id ||
+            (params[6] ?? null) !== row.user_id || row.messages.at(-1)?.id !== params[7]) {
           return { rows: [], rowCount: 0 };
         }
         row = {
@@ -83,9 +130,15 @@ export async function runChatRoute(input: {
           step_count: Number(params[3]),
           run_token_count: Number(params[4]),
           status: String(params[5]),
+          updated_at: Date.now(),
         };
         return { rows: [], rowCount: 1 };
       }
+      const error = input.databaseFailure?.({
+        phase: "begin",
+        messages: JSON.parse(String(params[1])),
+      });
+      if (error) throw error;
       row = {
         ...row,
         messages: JSON.parse(String(params[1])),
@@ -93,6 +146,7 @@ export async function runChatRoute(input: {
         step_count: Number(params[2]),
         run_token_count: Number(params[3]),
         status: "running",
+        updated_at: Date.now(),
       };
       return { rows: [], rowCount: 1 };
     }
@@ -142,35 +196,45 @@ export async function runChatRoute(input: {
         };
       },
     }, async () => {
-      const response = await POST(new Request("http://localhost/api/chat", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        signal: input.signal,
-        body: JSON.stringify({
-          chatId: CHAT_ID,
-          generalMode: input.anonymous === true,
-          message: {
-            id: "evaluation-message",
-            role: "user",
-            parts: [{ type: "text", text: input.question }],
-          },
-        }),
-      }));
-      const body = await response.text();
-      assert.equal(response.status, input.expectedStatus ?? 200, body);
-      const events: Array<Record<string, unknown>> = [];
-      if (response.status === 200) {
-        for (const line of body.split("\n")) {
-          if (!line.startsWith("data: ")) continue;
-          const payload = line.slice(6);
-          if (payload === "[DONE]") continue;
-          const event: unknown = JSON.parse(payload);
-          assert.ok(event && typeof event === "object" && !Array.isArray(event));
-          events.push(event as Record<string, unknown>);
+      const request = async (question: string, messageId: string, expectedStatus: number) => {
+        const response = await POST(new Request("http://localhost/api/chat", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          signal: input.signal,
+          body: JSON.stringify({
+            chatId: CHAT_ID,
+            generalMode: input.anonymous === true,
+            message: {
+              id: messageId,
+              role: "user",
+              parts: [{ type: "text", text: question }],
+            },
+          }),
+        }));
+        const body = await response.text();
+        assert.equal(response.status, expectedStatus, body);
+        const events: Array<Record<string, unknown>> = [];
+        if (response.status === 200) {
+          for (const line of body.split("\n")) {
+            if (!line.startsWith("data: ")) continue;
+            const payload = line.slice(6);
+            if (payload === "[DONE]") continue;
+            const event: unknown = JSON.parse(payload);
+            assert.ok(event && typeof event === "object" && !Array.isArray(event));
+            events.push(event as Record<string, unknown>);
+          }
+          assert.ok(row, "The chat route did not persist a session.");
         }
-        assert.ok(row, "The chat route did not persist a session.");
+        return { events, row: row && structuredClone(row), body };
+      };
+      const first = await request(input.question, "evaluation-message", input.expectedStatus ?? 200);
+      if (row && row.status === "running" && input.followUpRunningAgeMs !== undefined) {
+        row.updated_at = Date.now() - input.followUpRunningAgeMs;
       }
-      return { events, row, retrievals, logs, documentToolResults, body };
+      const followUp = input.followUpQuestion
+        ? await request(input.followUpQuestion, "follow-up-message", 200)
+        : undefined;
+      return { ...first, followUp, retrievals, logs, documentToolResults };
     });
   } finally {
     mock.restoreAll();

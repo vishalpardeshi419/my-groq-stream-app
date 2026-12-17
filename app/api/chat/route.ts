@@ -44,6 +44,7 @@ import {
   finishChatRun,
   getChatSession,
   prepareSessionTransitionWithStore,
+  releaseFailedChatRun,
   type SessionTransitionRequest,
 } from "@/lib/chat-session-store";
 import type { OrderApprovalSnapshot } from "@/lib/order-store";
@@ -904,6 +905,26 @@ export async function POST(req: Request) {
     }
   }
 
+  const runMessageId = transitionRequest.message.id;
+  const finishRun = async (
+    input: Omit<Parameters<typeof finishChatRun>[0], "runMessageId">,
+  ) => {
+    try {
+      await finishChatRun({ ...input, runMessageId });
+    } catch (error) {
+      try {
+        await releaseFailedChatRun(chatId, userId, runMessageId);
+      } catch (cleanupError) {
+        logStructuredEvent("chat.session.persistence.error", {
+          chatId,
+          operation: "release",
+          errorType: cleanupError instanceof Error ? cleanupError.name : typeof cleanupError,
+        });
+      }
+      throw error;
+    }
+  };
+
   let usedDocumentSearchSources = false;
   let completedSteps = runState.stepCount;
 
@@ -1085,7 +1106,7 @@ export async function POST(req: Request) {
           data: source,
         });
         sendFinalMetrics("completed");
-        await finishChatRun({
+        await finishRun({
           chatId,
           userId,
           messages: [
@@ -2153,7 +2174,7 @@ export async function POST(req: Request) {
                 }]
               : []),
           ];
-          await finishChatRun({
+          await finishRun({
             chatId,
             userId,
             messages: [
@@ -2171,7 +2192,7 @@ export async function POST(req: Request) {
         } catch (error) {
           clearWallClockTimer();
           try {
-            await finishChatRun({
+            await finishRun({
               chatId,
               userId,
               messages: trustedMessages,
@@ -2336,7 +2357,7 @@ export async function POST(req: Request) {
                       },
                     ]
                   : checkpointMessages;
-              await finishChatRun({
+              await finishRun({
                 chatId,
                 userId,
                 messages: finalMessages,
@@ -2350,7 +2371,11 @@ export async function POST(req: Request) {
                 operation: "checkpoint",
                 errorType: error instanceof Error ? error.name : typeof error,
               });
-              throw error;
+              writer.write({
+                type: "error",
+                errorText:
+                  "The response could not be confirmed as saved. Check your chat history before continuing.",
+              });
             }
           },
         }),

@@ -728,6 +728,7 @@ test("an update to the current order status skips approval and persists a clear 
     await finishChatRun({
       chatId: "00000000-0000-4000-8000-000000000001",
       userId: "user-1",
+      runMessageId: "noop-user",
       messages,
       stepCount: 2,
       runTokenCount: 120,
@@ -912,6 +913,7 @@ test("rejected approval resolves to a persisted denial and non-empty assistant r
   await finishChatRun({
     chatId: "00000000-0000-4000-8000-000000000001",
     userId: "user-1",
+    runMessageId: "test-run",
     messages: finalMessages,
     stepCount: 2,
     runTokenCount: 120,

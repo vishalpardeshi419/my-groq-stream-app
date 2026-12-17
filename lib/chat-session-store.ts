@@ -5,6 +5,7 @@ import { getDatabasePool } from "@/lib/database";
 import { getChatTestOverrides } from "@/lib/chat-test-context";
 import { withOrderDatabase } from "@/lib/agent-tools";
 import { createOrderStore, type DemoOrderUpdate, type OrderApprovalSnapshot } from "@/lib/order-store";
+import { STALE_CHAT_RUN_MS } from "@/lib/chat-tool-config";
 
 export type PendingToolCall = {
   approvalId: string;
@@ -31,6 +32,7 @@ type ChatSessionRow = QueryResultRow & {
   run_token_count: number;
   status: ChatSession["status"];
   user_id: string | null;
+  stale_running?: boolean;
 };
 
 type SessionTransition = {
@@ -357,16 +359,17 @@ function toChatSession(row: ChatSessionRow): ChatSession {
     pendingToolCalls: row.pending_tool_calls,
     stepCount: row.step_count,
     runTokenCount: row.run_token_count,
-    status: row.status,
+    status: row.status === "running" && row.stale_running ? "ready" : row.status,
   };
 }
 
 export async function getChatSession(chatId: string, userId: string | null) {
   const result = await getDatabasePool().query<ChatSessionRow>(
-    `SELECT chat_id, messages, pending_tool_calls, step_count, run_token_count, status, user_id
+    `SELECT chat_id, messages, pending_tool_calls, step_count, run_token_count, status, user_id,
+            (status = 'running' AND updated_at < now() - ($3 * interval '1 millisecond')) AS stale_running
      FROM chat_agent_sessions
      WHERE chat_id = $1 AND user_id IS NOT DISTINCT FROM $2`,
-    [chatId, userId],
+    [chatId, userId, STALE_CHAT_RUN_MS],
   );
 
   return result.rows[0] ? toChatSession(result.rows[0]) : null;
@@ -427,11 +430,12 @@ export async function beginChatRun<T, A = never>(
   try {
     await client.query("BEGIN");
     const result = await client.query<ChatSessionRow>(
-      `SELECT chat_id, messages, pending_tool_calls, step_count, run_token_count, status, user_id
+      `SELECT chat_id, messages, pending_tool_calls, step_count, run_token_count, status, user_id,
+              (status = 'running' AND updated_at < now() - ($3 * interval '1 millisecond')) AS stale_running
        FROM chat_agent_sessions
        WHERE chat_id = $1 AND user_id IS NOT DISTINCT FROM $2
        FOR UPDATE`,
-      [chatId, userId],
+      [chatId, userId, STALE_CHAT_RUN_MS],
     );
     const existing = result.rows[0] ? toChatSession(result.rows[0]) : null;
     const transition = await prepareSessionTransitionWithStore(
@@ -499,6 +503,7 @@ export async function beginChatRun<T, A = never>(
 export async function finishChatRun({
   chatId,
   userId,
+  runMessageId,
   messages,
   stepCount,
   runTokenCount,
@@ -506,6 +511,7 @@ export async function finishChatRun({
 }: {
   chatId: string;
   userId: string | null;
+  runMessageId: string;
   messages: UIMessage[];
   stepCount: number;
   runTokenCount: number;
@@ -513,11 +519,13 @@ export async function finishChatRun({
 }) {
   const pendingToolCalls = getPendingToolCalls(messages, orderSnapshots);
   const status = pendingToolCalls.length > 0 ? "awaiting_approval" : "ready";
+  // The saved last user message fences out late writes from a recovered run.
   const result = await getDatabasePool().query(
     `UPDATE chat_agent_sessions
      SET messages = $2, pending_tool_calls = $3, step_count = $4,
          run_token_count = $5, status = $6, updated_at = now()
-     WHERE chat_id = $1 AND user_id IS NOT DISTINCT FROM $7 AND status = 'running'`,
+     WHERE chat_id = $1 AND user_id IS NOT DISTINCT FROM $7 AND status = 'running'
+       AND messages->-1->>'id' = $8`,
     [
       chatId,
       JSON.stringify(messages),
@@ -526,10 +534,24 @@ export async function finishChatRun({
       runTokenCount,
       status,
       userId,
+      runMessageId,
     ],
   );
 
   if (result.rowCount !== 1) {
     throw new Error("The chat checkpoint could not be saved.");
   }
+}
+
+export async function releaseFailedChatRun(
+  chatId: string,
+  userId: string | null,
+  runMessageId: string,
+) {
+  await getDatabasePool().query(
+    `UPDATE chat_agent_sessions SET status = 'ready', updated_at = now()
+     WHERE chat_id = $1 AND user_id IS NOT DISTINCT FROM $2 AND status = 'running'
+       AND messages->-1->>'id' = $3`,
+    [chatId, userId, runMessageId],
+  );
 }

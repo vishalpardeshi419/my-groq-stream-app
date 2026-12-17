@@ -3,6 +3,7 @@ import Module from "node:module";
 import path from "node:path";
 import test, { afterEach, before, after, mock } from "node:test";
 import type { UIMessage } from "ai";
+import { DatabaseError } from "pg";
 import { getDatabasePool } from "../lib/database";
 import { getRecord, updateRecord, installOrderFixture, snapshot } from "./support/order-fixture";
 import { finishChatRun } from "../lib/chat-session-store";
@@ -45,6 +46,8 @@ const moduleInternals = Module as unknown as {
 };
 const originalResolveFilename = moduleInternals._resolveFilename;
 let POST: ChatPost;
+let GET: typeof import("../app/api/chat/route").GET;
+let DELETE: typeof import("../app/api/chat/route").DELETE;
 let authApi: { getSession: (...args: unknown[]) => Promise<unknown> };
 
 before(async () => {
@@ -53,7 +56,7 @@ before(async () => {
       ? path.join(__dirname, "support", "server-only.cjs")
       : originalResolveFilename.call(this, request, ...rest);
   };
-  ({ POST } = await import("../app/api/chat/route"));
+  ({ POST, GET, DELETE } = await import("../app/api/chat/route"));
   authApi = (await import("../lib/auth")).auth.api as never;
 });
 
@@ -145,6 +148,12 @@ function installHarness(row: SessionRow, signedInUserId: string | null) {
       return ownedBy(parameters[1], parameters[0])
         ? { rows: [state.row], rowCount: 1 }
         : { rows: [], rowCount: 0 };
+    }
+    if (statement.startsWith("INSERT INTO chat_agent_sessions") &&
+        parameters[0] === state.row.chat_id) {
+      const error = new DatabaseError("duplicate key", 0, "error");
+      error.code = "23505";
+      throw error;
     }
     if (statement.startsWith("UPDATE chat_agent_sessions")) {
       if (sql.includes("status = 'ready'")) {
@@ -268,6 +277,7 @@ test("store: an approval request is checkpointed as awaiting_approval with its p
   await finishChatRun({
     chatId: CHAT_ID,
     userId: OWNER,
+    runMessageId: "test-run",
     messages: running.messages,
     stepCount: 2,
     runTokenCount: 120,
@@ -298,6 +308,7 @@ test("store: a checkpoint cannot be written for a session that is not running", 
     finishChatRun({
       chatId: CHAT_ID,
       userId: OWNER,
+      runMessageId: "test-run",
       messages: state.row.messages,
       stepCount: 2,
       runTokenCount: 120,
@@ -607,6 +618,92 @@ test("route: a signed-in user cannot resume an anonymous session", async () => {
   assert.equal(response.status, 409);
   assert.equal(currentRecord().status, originalRecord.status);
   assert.equal(state.row.status, "awaiting_approval");
+});
+
+test("route: knowing another anonymous chat ID permits reading and continuing it", async () => {
+  const anonymousChat = pendingSession([], { user_id: null, status: "ready" });
+  anonymousChat.messages = [{
+    id: "original-message",
+    role: "user",
+    parts: [{ type: "text", text: "Original anonymous message." }],
+  }];
+  const state = installHarness(anonymousChat, null);
+
+  const read = await GET(new Request(`http://localhost/api/chat?chatId=${CHAT_ID}`));
+  assert.equal(read.status, 200);
+  const restored = await read.json() as { messages: UIMessage[] };
+  assert.deepEqual(restored.messages, anonymousChat.messages);
+
+  const response = await post({
+    chatId: CHAT_ID,
+    generalMode: true,
+    message: {
+      id: "other-anonymous-message",
+      role: "user",
+      parts: [{ type: "text", text: "Update demo order 999 to shipped." }],
+    },
+  });
+  const body = await response.text();
+  assert.equal(response.status, 200);
+  assert.match(body, /not found/i);
+  assert.ok(state.row.messages.some((message) => message.id === "other-anonymous-message"));
+  assert.equal(state.row.user_id, null);
+});
+
+test("route: another owner cannot read or continue a signed-in user's chat ID", async () => {
+  const state = installHarness(pendingSession([shippedCall]), OTHER_USER);
+  const read = await GET(new Request(`http://localhost/api/chat?chatId=${CHAT_ID}`));
+  assert.equal(read.status, 200);
+  const restored = await read.json() as { messages: UIMessage[] };
+  assert.deepEqual(restored.messages, []);
+
+  const response = await post({
+    chatId: CHAT_ID,
+    generalMode: true,
+    message: {
+      id: "other-user-message",
+      role: "user",
+      parts: [{ type: "text", text: "Hello" }],
+    },
+  });
+  assert.equal(response.status, 500);
+  assert.match(JSON.stringify(await response.json()), /unable to start the chat session/i);
+  assert.equal(state.row.user_id, OWNER);
+  assert.equal(state.row.messages.some((message) => message.id === "other-user-message"), false);
+});
+
+test("route: missing and malformed chat IDs are rejected before authentication", async () => {
+  const session = mock.method(authApi, "getSession", async () => null);
+  for (const chatId of [undefined, "not-a-uuid"]) {
+    const body = {
+      ...(chatId === undefined ? {} : { chatId }),
+      message: { id: "message", role: "user", parts: [{ type: "text", text: "Hello" }] },
+    };
+    const postResponse = await post(body);
+    assert.equal(postResponse.status, 400);
+    assert.match(JSON.stringify(await postResponse.json()), /valid chatId/);
+
+    const url = chatId === undefined
+      ? "http://localhost/api/chat"
+      : `http://localhost/api/chat?chatId=${chatId}`;
+    for (const handler of [GET, DELETE]) {
+      const response = await handler(new Request(url));
+      assert.equal(response.status, 400);
+      assert.match(JSON.stringify(await response.json()), /valid chatId/);
+    }
+  }
+  assert.equal(session.mock.calls.length, 0);
+});
+
+test("route: a valid unknown chat ID returns an empty history", async () => {
+  installHarness(pendingSession([shippedCall]), null);
+  const response = await GET(new Request(
+    "http://localhost/api/chat?chatId=00000000-0000-4000-8000-0000000000a2",
+  ));
+  assert.equal(response.status, 200);
+  const result = await response.json() as { messages: UIMessage[]; status: string };
+  assert.deepEqual(result.messages, []);
+  assert.equal(result.status, "ready");
 });
 
 // Characterization of the authorization caveat in the deliverable notes: an

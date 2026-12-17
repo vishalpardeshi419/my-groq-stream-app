@@ -8,6 +8,8 @@ import { MockLanguageModelV4, simulateReadableStream } from "ai/test";
 import { withChatTestOverrides } from "../lib/chat-test-context";
 import { getDatabasePool } from "../lib/database";
 import { createOrderStore, ORDER_APPROVAL_TTL_SECONDS, type OrderStore } from "../lib/order-store";
+import { finishChatRun, releaseFailedChatRun } from "../lib/chat-session-store";
+import { STALE_CHAT_RUN_MS } from "../lib/chat-tool-config";
 
 const database = process.env.TEST_DATABASE_URL;
 assert.ok(database, "TEST_DATABASE_URL must point to an isolated test database.");
@@ -51,6 +53,22 @@ function modelFor(calls: Array<{ id: string; input: unknown }>) {
   });
 }
 
+function answerStream(text: string) {
+  return {
+    stream: simulateReadableStream({ chunks: [
+      { type: "stream-start" as const, warnings: [] },
+      { type: "text-start" as const, id: "answer" },
+      { type: "text-delta" as const, id: "answer", delta: text },
+      { type: "text-end" as const, id: "answer" },
+      { type: "finish" as const, usage, finishReason: { unified: "stop" as const, raw: "stop" } },
+    ] }),
+  };
+}
+
+function answerModel(text: string) {
+  return new MockLanguageModelV4({ doStream: async () => answerStream(text) });
+}
+
 async function post(body: unknown, model = modelFor([]), orderStore?: OrderStore) {
   return withChatTestOverrides({ model, orderStore }, async () => {
     const response = await POST(new Request("http://localhost/api/chat", {
@@ -62,10 +80,18 @@ async function post(body: unknown, model = modelFor([]), orderStore?: OrderStore
   });
 }
 
-async function reset() {
+async function cleanup() {
   await pool.query("DELETE FROM chat_agent_sessions");
   await pool.query("DELETE FROM order_approval_executions");
-  await pool.query("UPDATE orders SET status = 'delivered', opened = false, version = 0 WHERE order_id = '123'");
+  await pool.query("DELETE FROM orders");
+}
+
+async function reset() {
+  await cleanup();
+  await pool.query(
+    `INSERT INTO orders (order_id, amount, currency, days_since_purchase, status, opened)
+     VALUES ('123', 5000, 'INR', 5, 'delivered', false)`,
+  );
 }
 
 async function propose(chatId: string, calls: Array<{ id: string; input: unknown }> = [{ id: "update-call", input: { record_id: "123", patch: { opened: true } } }]) {
@@ -93,6 +119,145 @@ test("actual chat route persists approval decisions and order updates", async (t
     const { auth } = await import("../lib/auth");
     resolver._resolveFilename = originalResolve;
     mock.method(auth.api, "getSession", (async () => null) as never);
+    t.afterEach(async () => {
+      await cleanup();
+      const { rows } = await pool.query(
+        `SELECT EXISTS (SELECT 1 FROM chat_agent_sessions) AS chats,
+                EXISTS (SELECT 1 FROM order_approval_executions) AS approvals,
+                EXISTS (SELECT 1 FROM orders) AS orders`,
+      );
+      assert.deepEqual(rows[0], { chats: false, approvals: false, orders: false });
+    });
+    await t.test("the user turn is running before generation and the final answer is saved as ready", { timeout: 10_000 }, async () => {
+      await reset();
+      const chatId = randomUUID();
+      const messageId = randomUUID();
+      let markStarted!: () => void;
+      let release!: () => void;
+      const started = new Promise<void>((resolve) => { markStarted = resolve; });
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      const model = new MockLanguageModelV4({
+        doStream: async () => {
+          markStarted();
+          await gate;
+          return answerStream("Stored answer.");
+        },
+      });
+      const response = post({
+        chatId,
+        generalMode: true,
+        message: { id: messageId, role: "user", parts: [{ type: "text", text: "Hello" }] },
+      }, model);
+      try {
+        await Promise.race([
+          started,
+          response.then(() => { throw new Error("The route finished before model generation."); }),
+        ]);
+        const running = await pool.query(
+          "SELECT status, messages FROM chat_agent_sessions WHERE chat_id = $1",
+          [chatId],
+        );
+        assert.equal(running.rows[0].status, "running");
+        assert.equal(running.rows[0].messages[0].id, messageId);
+      } finally {
+        release();
+      }
+      const result = await response;
+      assert.equal(result.status, 200);
+      assert.match(result.body, /Stored answer\./);
+      const saved = await pool.query(
+        "SELECT status, messages FROM chat_agent_sessions WHERE chat_id = $1",
+        [chatId],
+      );
+      assert.equal(saved.rows[0].status, "ready");
+      assert.equal(saved.rows[0].messages[0].id, messageId);
+      assert.ok(saved.rows[0].messages.some((message: { role: string; parts: Array<{ type: string; text?: string }> }) =>
+        message.role === "assistant" && message.parts.some((part) =>
+          part.type === "text" && part.text === "Stored answer.")));
+    });
+
+    await t.test("a failed final checkpoint releases the session for a second message", { timeout: 10_000 }, async () => {
+      await reset();
+      const chatId = randomUUID();
+      await pool.query(`
+        CREATE FUNCTION fail_final_chat_checkpoint() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+          IF OLD.status = 'running' AND NEW.status = 'ready' AND NEW.messages <> OLD.messages
+          THEN RAISE EXCEPTION 'injected checkpoint failure'; END IF;
+          RETURN NEW;
+        END $$;
+        CREATE TRIGGER fail_final_chat_checkpoint BEFORE UPDATE ON chat_agent_sessions
+        FOR EACH ROW EXECUTE FUNCTION fail_final_chat_checkpoint();
+      `);
+      try {
+        const first = await post({
+          chatId,
+          generalMode: true,
+          message: { id: randomUUID(), role: "user", parts: [{ type: "text", text: "Hello" }] },
+        }, answerModel("First answer."));
+        assert.equal(first.status, 200);
+        assert.match(first.body, /First answer\./);
+        assert.match(first.body, /could not be confirmed as saved/i);
+        assert.doesNotMatch(first.body, /injected checkpoint failure/);
+        const saved = await pool.query("SELECT status, messages FROM chat_agent_sessions WHERE chat_id = $1", [chatId]);
+        assert.equal(saved.rows[0].status, "ready");
+        assert.equal(saved.rows[0].messages.length, 1);
+      } finally {
+        await pool.query("DROP TRIGGER fail_final_chat_checkpoint ON chat_agent_sessions");
+        await pool.query("DROP FUNCTION fail_final_chat_checkpoint()");
+      }
+      const second = await post({
+        chatId,
+        generalMode: true,
+        message: { id: randomUUID(), role: "user", parts: [{ type: "text", text: "Hello again" }] },
+      }, answerModel("Second answer."));
+      assert.equal(second.status, 200);
+      assert.match(second.body, /Second answer\./);
+      const saved = await pool.query("SELECT status, messages FROM chat_agent_sessions WHERE chat_id = $1", [chatId]);
+      assert.equal(saved.rows[0].status, "ready");
+      assert.match(JSON.stringify(saved.rows[0].messages), /Second answer\./);
+    });
+
+    await t.test("a stale running session recovers after five minutes and rejects late writes", { timeout: 10_000 }, async () => {
+      await reset();
+      const chatId = randomUUID();
+      const oldMessageId = randomUUID();
+      await pool.query(
+        `INSERT INTO chat_agent_sessions (chat_id, messages, status, updated_at)
+         VALUES ($1, $2, 'running', now() - ($3 * interval '1 millisecond'))`,
+        [chatId, JSON.stringify([{ id: oldMessageId, role: "user", parts: [{ type: "text", text: "Earlier question" }] }]), STALE_CHAT_RUN_MS - 10_000],
+      );
+      const next = {
+        chatId,
+        generalMode: true,
+        message: { id: randomUUID(), role: "user", parts: [{ type: "text", text: "Hello again" }] },
+      };
+      assert.equal((await post(next, answerModel("Must not run."))).status, 409);
+      await pool.query(
+        "UPDATE chat_agent_sessions SET updated_at = now() - ($2 * interval '1 millisecond') WHERE chat_id = $1",
+        [chatId, STALE_CHAT_RUN_MS + 1_000],
+      );
+      const model = new MockLanguageModelV4({
+        doStream: async () => {
+          await releaseFailedChatRun(chatId, null, oldMessageId);
+          await assert.rejects(finishChatRun({
+            chatId, userId: null, runMessageId: oldMessageId,
+            messages: [{ id: randomUUID(), role: "assistant", parts: [{ type: "text", text: "Stale answer." }] }],
+            stepCount: 1, runTokenCount: 0,
+          }), /checkpoint could not be saved/);
+          assert.equal((await pool.query("SELECT status FROM chat_agent_sessions WHERE chat_id = $1", [chatId])).rows[0].status, "running");
+          return answerStream("Recovered answer.");
+        },
+      });
+      const result = await post(next, model);
+      assert.equal(result.status, 200);
+      assert.match(result.body, /Recovered answer\./);
+      const saved = await pool.query("SELECT status, messages FROM chat_agent_sessions WHERE chat_id = $1", [chatId]);
+      assert.equal(saved.rows[0].status, "ready");
+      assert.match(JSON.stringify(saved.rows[0].messages), /Recovered answer\./);
+      assert.doesNotMatch(JSON.stringify(saved.rows[0].messages), /Stale answer\./);
+    });
+
     await t.test("approval checkpoints a snapshot and updates exactly once", async () => {
       await reset();
       const chatId = randomUUID();
@@ -107,6 +272,10 @@ test("actual chat route persists approval decisions and order updates", async (t
       const decision = { chatId, approvalResponses: [{ id: pending[0].approvalId, approved: true }] };
       const result = await post(decision);
       assert.equal(result.status, 200, result.body);
+      const saved = await pool.query("SELECT status, messages, pending_tool_calls FROM chat_agent_sessions WHERE chat_id = $1", [chatId]);
+      assert.equal(saved.rows[0].status, "ready");
+      assert.deepEqual(saved.rows[0].pending_tool_calls, []);
+      assert.match(JSON.stringify(saved.rows[0].messages), /output-available/);
       assert.deepEqual(await order(), { status: "delivered", opened: true, version: 1 });
       assert.equal((await post(decision)).status, 409);
       assert.equal((await order()).version, 1);

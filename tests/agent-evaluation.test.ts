@@ -9,6 +9,7 @@ import {
   MAX_RUN_TOKENS,
   MAX_TOOL_REPAIR_ATTEMPTS,
   MAX_TOOL_STEPS,
+  STALE_CHAT_RUN_MS,
 } from "../lib/chat-tool-config";
 import { getChatTestOverrides, withChatTestOverrides } from "../lib/chat-test-context";
 import {
@@ -341,6 +342,24 @@ test("the chat route streams a safe rate-limit response after provider failure",
   assert.doesNotMatch(result.body, /remainingRequestBudgetMs|60_000/);
 });
 
+test("a valid chat ID with no existing session starts a new anonymous chat", async () => {
+  const model = new MockLanguageModelV4({
+    doStream: async () => answerStep("A mocked answer."),
+  });
+  const result = await inTestEnvironment(() =>
+    runChatRoute({
+      question: "What is 2 + 2?",
+      model,
+      anonymous: true,
+    }),
+  );
+  assert.match(result.body, /A mocked answer\./);
+  assert.equal(result.row?.user_id, null);
+  assert.equal(result.row?.status, "ready");
+  assert.ok(result.row?.messages.some((message) => message.id === "evaluation-message"));
+  assert.equal(model.doStreamCalls.length, 1);
+});
+
 function provider500() {
   return Object.assign(new Error("private provider failure"), { statusCode: 500 });
 }
@@ -503,6 +522,240 @@ test("the chat route retries a transient provider 500 before streaming", { timeo
     if (originalFaultMode === undefined) delete env.LLM_FAULT_MODE;
     else env.LLM_FAULT_MODE = originalFaultMode;
   }
+});
+
+function databaseUnavailable() {
+  return Object.assign(new Error("private database failure"), { code: "ECONNRESET" });
+}
+
+test("the chat route fails before generation when saving the user message fails", { timeout: 5_000 }, async () => {
+  const model = new MockLanguageModelV4({ doStream: async () => answerStep("Never generated.") });
+  const result = await inTestEnvironment(() =>
+    runChatRoute({
+      question: "What is 2 + 2?",
+      model,
+      anonymous: true,
+      expectedStatus: 500,
+      databaseFailure: ({ phase }) => phase === "begin" ? databaseUnavailable() : undefined,
+    }),
+  );
+
+  assert.match(result.body, /unable to start the chat session/i);
+  assert.doesNotMatch(result.body, /private database failure/);
+  assert.equal(model.doStreamCalls.length, 0);
+  assert.equal(result.row, undefined);
+  assert.ok(result.logs.some((entry) =>
+    entry.event === "chat.session.persistence.error" && entry.operation === "begin"));
+});
+
+test("a failed final checkpoint does not hide an already streamed answer", { timeout: 5_000 }, async () => {
+  const model = new MockLanguageModelV4({ doStream: async () => answerStep("The answer is 4.") });
+  let answerWriteAttempted = false;
+  const result = await inTestEnvironment(() =>
+    runChatRoute({
+      question: "What is 2 + 2?",
+      model,
+      anonymous: true,
+      databaseFailure: ({ phase, messages }) => {
+        if (phase !== "checkpoint") return;
+        answerWriteAttempted = messages.some((message) =>
+          message.role === "assistant" && message.parts.some((part) =>
+            part.type === "text" && part.text === "The answer is 4."));
+        return databaseUnavailable();
+      },
+    }),
+  );
+
+  assert.match(result.body, /The answer is 4\./);
+  assert.match(result.body, /data: \[DONE\]\s*$/);
+  assert.ok(result.events.some((event) =>
+    event.type === "error" &&
+    event.errorText === "The response could not be confirmed as saved. Check your chat history before continuing."));
+  assert.doesNotMatch(result.body, /private database failure/);
+  assert.equal(model.doStreamCalls.length, 1);
+  assert.equal(answerWriteAttempted, true);
+  assert.equal(result.row?.status, "ready");
+  assert.ok(result.logs.some((entry) =>
+    entry.event === "chat.session.persistence.error" && entry.operation === "checkpoint"));
+});
+
+test("a second message succeeds after a failed final checkpoint", { timeout: 5_000 }, async () => {
+  let calls = 0;
+  let failedCheckpoint = false;
+  const model = new MockLanguageModelV4({
+    doStream: async () => answerStep(++calls === 1 ? "First answer." : "Follow-up answer."),
+  });
+  const result = await inTestEnvironment(() =>
+    runChatRoute({
+      question: "What is 2 + 2?",
+      followUpQuestion: "What is 3 + 3?",
+      model,
+      anonymous: true,
+      databaseFailure: ({ phase }) => {
+        if (phase === "checkpoint" && !failedCheckpoint) {
+          failedCheckpoint = true;
+          return databaseUnavailable();
+        }
+      },
+    }),
+  );
+
+  assert.match(result.body, /First answer\./);
+  assert.match(result.body, /response could not be confirmed as saved/i);
+  assert.equal(result.row?.status, "ready");
+  assert.match(result.followUp?.body ?? "", /Follow-up answer\./);
+  assert.equal(result.followUp?.row?.status, "ready");
+  assert.ok(result.followUp?.row?.messages.some((message) =>
+    message.role === "assistant" && message.parts.some((part) =>
+      part.type === "text" && part.text === "Follow-up answer.")));
+  assert.equal(model.doStreamCalls.length, 2);
+});
+
+test("a fresh running session still blocks a second message", { timeout: 5_000 }, async () => {
+  const model = new MockLanguageModelV4({ doStream: async () => answerStep("Unexpected.") });
+  const result = await inTestEnvironment(() =>
+    runChatRoute({
+      question: "What is 2 + 2?",
+      anonymous: true,
+      model,
+      initialRunningAgeMs: 1_000,
+      expectedStatus: 409,
+    }),
+  );
+  assert.match(result.body, /already processing/i);
+  assert.equal(model.doStreamCalls.length, 0);
+});
+
+test("a failed cleanup leaves the original error visible and stale recovery unblocks the chat", { timeout: 5_000 }, async () => {
+  let failedCheckpoint = false;
+  let calls = 0;
+  const model = new MockLanguageModelV4({
+    doStream: async () => answerStep(++calls === 1 ? "First answer." : "Recovered answer."),
+  });
+  const result = await inTestEnvironment(() =>
+    runChatRoute({
+      question: "What is 2 + 2?",
+      followUpQuestion: "What is 3 + 3?",
+      followUpRunningAgeMs: STALE_CHAT_RUN_MS + 1_000,
+      anonymous: true,
+      model,
+      databaseFailure: ({ phase }) => {
+        if (phase === "release") return databaseUnavailable();
+        if (phase === "checkpoint" && !failedCheckpoint) {
+          failedCheckpoint = true;
+          return databaseUnavailable();
+        }
+      },
+    }),
+  );
+  assert.match(result.body, /First answer\./);
+  assert.match(result.body, /response could not be confirmed as saved/i);
+  assert.equal(result.row?.status, "running");
+  assert.ok(result.logs.some((entry) =>
+    entry.event === "chat.session.persistence.error" && entry.operation === "release"));
+  assert.match(result.followUp?.body ?? "", /Recovered answer\./);
+  assert.equal(result.followUp?.row?.status, "ready");
+});
+
+test("a stale run is recoverable and its late writes cannot affect the new run", { timeout: 5_000 }, async () => {
+  const model = new MockLanguageModelV4({
+    doStream: async () => {
+      const { finishChatRun, releaseFailedChatRun } = await import("../lib/chat-session-store");
+      await releaseFailedChatRun("00000000-0000-4000-8000-000000000001", null, "stale-message");
+      await assert.rejects(finishChatRun({
+        chatId: "00000000-0000-4000-8000-000000000001",
+        userId: null,
+        runMessageId: "stale-message",
+        messages: [{ id: "old-answer", role: "assistant", parts: [{ type: "text", text: "Stale answer." }] }],
+        stepCount: 1,
+        runTokenCount: 0,
+      }), /checkpoint could not be saved/);
+      return answerStep("New answer.");
+    },
+  });
+  const result = await inTestEnvironment(() =>
+    runChatRoute({
+      question: "What is 2 + 2?",
+      anonymous: true,
+      model,
+      initialRunningAgeMs: STALE_CHAT_RUN_MS + 1_000,
+    }),
+  );
+  assert.match(result.body, /New answer\./);
+  assert.equal(result.row?.status, "ready");
+  assert.equal(result.row?.messages.some((message) => message.id === "old-answer"), false);
+  assert.equal(model.doStreamCalls.length, 1);
+});
+
+test("a failed partial-answer checkpoint preserves the original provider failure", { timeout: 5_000 }, async () => {
+  const model = new MockLanguageModelV4({
+    doStream: async () => partialAnswerThen500("Partial output."),
+  });
+  let partialWriteAttempted = false;
+  const result = await inTestEnvironment(() =>
+    runChatRoute({
+      question: "What is 2 + 2?",
+      model,
+      anonymous: true,
+      databaseFailure: ({ phase, messages }) => {
+        if (phase !== "checkpoint") return;
+        partialWriteAttempted = messages.some((message) =>
+          message.role === "assistant" && message.parts.some((part) =>
+            part.type === "text" && part.text === "Partial output."));
+        return databaseUnavailable();
+      },
+    }),
+  );
+
+  assert.match(result.body, /Partial output\./);
+  assert.match(result.body, /unexpected error/i);
+  assert.match(result.body, /data: \[DONE\]\s*$/);
+  assert.ok(result.events.some((event) =>
+    event.type === "error" &&
+    event.errorText === "The response could not be confirmed as saved. Check your chat history before continuing."));
+  assert.doesNotMatch(result.body, /private database failure|private provider failure/);
+  assert.equal(model.doStreamCalls.length, 1);
+  assert.equal(partialWriteAttempted, true);
+  assert.equal(result.row?.status, "ready");
+  assert.ok(result.logs.some((entry) =>
+    entry.event === "chat.generation.error" && entry.providerErrorStatusCode === 500));
+  assert.ok(result.logs.some((entry) =>
+    entry.event === "chat.session.persistence.error" && entry.operation === "checkpoint"));
+});
+
+test("a failed final tool-result checkpoint releases the session without saving the result", { timeout: 5_000 }, async () => {
+  let calls = 0;
+  let callsAtCheckpoint = 0;
+  const model = new MockLanguageModelV4({
+    doStream: async () => ++calls === 1
+      ? toolCallStep("calculator", "db-test-calculator", { expression: "2 + 2" })
+      : answerStep("The answer is 4."),
+  });
+  const result = await inTestEnvironment(() =>
+    runChatRoute({
+      question: "What is 2 + 2?",
+      model,
+      anonymous: true,
+      databaseFailure: ({ phase, messages }) => {
+        if (phase === "checkpoint" && messages.some((message) =>
+          message.parts.some((part) => part.type === "tool-calculator"))) {
+          callsAtCheckpoint = model.doStreamCalls.length;
+          return databaseUnavailable();
+        }
+      },
+    }),
+  );
+
+  assert.equal(model.doStreamCalls.length, 2);
+  assert.equal(callsAtCheckpoint, 2);
+  assert.ok(result.events.some((event) => event.type === "tool-output-available"));
+  assert.match(result.body, /data: \[DONE\]\s*$/);
+  assert.match(result.body, /response could not be confirmed as saved/i);
+  assert.equal(result.row?.status, "ready");
+  assert.equal(result.row?.messages.some((message) =>
+    message.parts.some((part) => part.type === "tool-calculator")), false);
+  assert.ok(result.logs.some((entry) =>
+    entry.event === "chat.session.persistence.error" && entry.operation === "checkpoint"));
 });
 
 test("the chat route preserves a tool result when continuation returns 500 before streaming", { timeout: 5_000 }, async () => {

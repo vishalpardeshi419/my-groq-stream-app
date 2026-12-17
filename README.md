@@ -74,10 +74,10 @@ npm run db:seed-orders
 ```
 
 The order integration tests require a dedicated PostgreSQL database. The store
-test creates and drops a uniquely named schema. The chat-route test modifies
-orders and sessions in the test database, so its database name must start with
-`orders_chat_test_`. Apply migrations and the seed to that database, then set
-`TEST_DATABASE_URL` before running:
+test creates and drops a uniquely named schema. The chat-route test deletes
+orders, approvals, and sessions in the test database before and after each
+case, so use a dedicated database whose name starts with `orders_chat_test_`.
+Apply migrations to it, then set `TEST_DATABASE_URL` before running:
 
 ```bash
 npm run test:orders-db
@@ -333,6 +333,7 @@ extension.
 - General-mode completions use the model's final text when available. Empty responses never leave a source label without answer text: live-information questions receive a clear inability-to-provide-live-data reply, while other empty responses receive a service error. Provider failures preserve their service error.
 - Invalid tool names and arguments are converted into a bounded correction result. The model gets at most two correction attempts; the second correction tells it to stop and explain the issue.
 - Chat history, pending approvals, step counts, and cumulative run-token totals persist in the PostgreSQL `chat_agent_sessions` table. `DATABASE_URL` is required in production; development defaults to the local `rag_db` database. A separate lifecycle hook logs completed or cancelled assistant responses but does not write a second message table.
+- If a final checkpoint fails, the response may not be saved and the route attempts to release the chat for another message. If release also fails or a process stops unexpectedly, a running session becomes recoverable on the next request after five minutes. Check history before continuing; unsaved answers and tool results cannot be recovered.
 - The existing general-knowledge-fallback checkbox remains unchanged; within the selected chat path the AI SDK chooses among available tools automatically, while risky actions require a manual approval decision. Approved order updates and the resulting chat checkpoint commit in one transaction.
 
 ## Token auditing
