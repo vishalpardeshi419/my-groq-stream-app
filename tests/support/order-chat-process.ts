@@ -20,7 +20,7 @@ async function main() {
   try {
     const { POST } = await import("../../app/api/chat/route");
     const { auth } = await import("../../lib/auth");
-    mock.method(auth.api, "getSession", (async () => null) as never);
+    mock.method(auth.api, "getSession", (async () => ({ user: { id: "chat-db-test-owner" } })) as never);
     if (approvalId) {
       const response = await POST(new Request("http://localhost/api/chat", {
         method: "POST",

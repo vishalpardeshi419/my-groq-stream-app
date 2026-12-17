@@ -10,6 +10,7 @@ import { getDatabasePool } from "../lib/database";
 import { createOrderStore, ORDER_APPROVAL_TTL_SECONDS, type OrderStore } from "../lib/order-store";
 import { finishChatRun, releaseFailedChatRun } from "../lib/chat-session-store";
 import { STALE_CHAT_RUN_MS } from "../lib/chat-tool-config";
+import { createRetrievalTrace } from "../lib/rag/retrieval-trace";
 
 const database = process.env.TEST_DATABASE_URL;
 assert.ok(database, "TEST_DATABASE_URL must point to an isolated test database.");
@@ -27,8 +28,12 @@ resolver._resolveFilename = function (request, ...rest) {
     : originalResolve.call(this, request, ...rest);
 };
 let POST: typeof import("../app/api/chat/route").POST;
+let GET: typeof import("../app/api/chat/route").GET;
+let DELETE: typeof import("../app/api/chat/route").DELETE;
 
 const pool = getDatabasePool();
+const TEST_USER = "chat-db-test-owner";
+const OTHER_USER = "chat-db-test-other";
 const usage = {
   inputTokens: { total: 10, noCache: 10, cacheRead: 0, cacheWrite: 0 },
   outputTokens: { total: 5, text: 5, reasoning: 0 },
@@ -70,7 +75,21 @@ function answerModel(text: string) {
 }
 
 async function post(body: unknown, model = modelFor([]), orderStore?: OrderStore) {
-  return withChatTestOverrides({ model, orderStore }, async () => {
+  return withChatTestOverrides({
+    model,
+    orderStore,
+    retrieve: async ({ query }) => ({
+      chunks: [],
+      trace: createRetrievalTrace({
+        originalQuery: query,
+        searchQuery: query,
+        queryRewritten: false,
+        rerankingEnabled: false,
+        searchTrace: { vectorCandidates: [], keywordCandidates: [], fusedCandidates: [] },
+        finalChunks: [],
+      }),
+    }),
+  }, async () => {
     const response = await POST(new Request("http://localhost/api/chat", {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -84,10 +103,16 @@ async function cleanup() {
   await pool.query("DELETE FROM chat_agent_sessions");
   await pool.query("DELETE FROM order_approval_executions");
   await pool.query("DELETE FROM orders");
+  await pool.query('DELETE FROM "user" WHERE id = ANY($1::text[])', [[TEST_USER, OTHER_USER]]);
 }
 
 async function reset() {
   await cleanup();
+  await pool.query(
+    `INSERT INTO "user" (id, name, email) VALUES ($1, 'Test owner', 'owner@example.test'),
+      ($2, 'Other user', 'other@example.test')`,
+    [TEST_USER, OTHER_USER],
+  );
   await pool.query(
     `INSERT INTO orders (order_id, amount, currency, days_since_purchase, status, opened)
      VALUES ('123', 5000, 'INR', 5, 'delivered', false)`,
@@ -115,18 +140,78 @@ async function order() {
 
 test("actual chat route persists approval decisions and order updates", async (t) => {
   try {
-    ({ POST } = await import("../app/api/chat/route"));
+    ({ POST, GET, DELETE } = await import("../app/api/chat/route"));
     const { auth } = await import("../lib/auth");
     resolver._resolveFilename = originalResolve;
-    mock.method(auth.api, "getSession", (async () => null) as never);
+    let signedInUserId: string | null = TEST_USER;
+    mock.method(auth.api, "getSession", (async () =>
+      signedInUserId ? { user: { id: signedInUserId } } : null) as never);
     t.afterEach(async () => {
+      signedInUserId = TEST_USER;
       await cleanup();
       const { rows } = await pool.query(
         `SELECT EXISTS (SELECT 1 FROM chat_agent_sessions) AS chats,
                 EXISTS (SELECT 1 FROM order_approval_executions) AS approvals,
-                EXISTS (SELECT 1 FROM orders) AS orders`,
+                EXISTS (SELECT 1 FROM orders) AS orders,
+                EXISTS (SELECT 1 FROM "user" WHERE id = ANY($1::text[])) AS users`,
+        [[TEST_USER, OTHER_USER]],
       );
-      assert.deepEqual(rows[0], { chats: false, approvals: false, orders: false });
+      assert.deepEqual(rows[0], { chats: false, approvals: false, orders: false, users: false });
+    });
+    await t.test("authentication protects old anonymous and owner-scoped chats", async () => {
+      await reset();
+      const oldId = randomUUID();
+      const ownerId = randomUUID();
+      const unknownId = randomUUID();
+      const messages = [{ id: "original", role: "user", parts: [{ type: "text", text: "Private history" }] }];
+      await pool.query(
+        `INSERT INTO chat_agent_sessions (chat_id, user_id, messages, status)
+         VALUES ($1, NULL, $3, 'ready'), ($2, $4, $3, 'ready')`,
+        [oldId, ownerId, JSON.stringify(messages), TEST_USER],
+      );
+      signedInUserId = null;
+      for (const chatId of [oldId, ownerId, unknownId]) {
+        const url = `http://localhost/api/chat?chatId=${chatId}`;
+        for (const response of [
+          await GET(new Request(url)),
+          await DELETE(new Request(url, { method: "DELETE" })),
+          await POST(new Request(url, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              chatId, generalMode: true,
+              message: { id: randomUUID(), role: "user", parts: [{ type: "text", text: "Hello" }] },
+            }),
+          })),
+        ]) {
+          assert.equal(response.status, 401);
+          assert.deepEqual(await response.json(), { error: "Sign in to use chat." });
+        }
+      }
+      signedInUserId = TEST_USER;
+      const own = await GET(new Request(`http://localhost/api/chat?chatId=${ownerId}`));
+      assert.deepEqual((await own.json() as { messages: unknown }).messages, messages);
+      const legacy = await GET(new Request(`http://localhost/api/chat?chatId=${oldId}`));
+      assert.deepEqual((await legacy.json() as { messages: unknown }).messages, []);
+      assert.equal((await post({
+        chatId: oldId, generalMode: true,
+        message: { id: randomUUID(), role: "user", parts: [{ type: "text", text: "Hello" }] },
+      }, answerModel("Must not run."))).status, 409);
+      signedInUserId = OTHER_USER;
+      const other = await GET(new Request(`http://localhost/api/chat?chatId=${ownerId}`));
+      assert.deepEqual((await other.json() as { messages: unknown }).messages, []);
+      assert.equal((await post({
+        chatId: ownerId, generalMode: true,
+        message: { id: randomUUID(), role: "user", parts: [{ type: "text", text: "Hello" }] },
+      }, answerModel("Must not run."))).status, 409);
+      const result = await pool.query(
+        "SELECT chat_id, user_id, messages FROM chat_agent_sessions ORDER BY chat_id",
+      );
+      assert.equal(result.rowCount, 2);
+      assert.deepEqual(result.rows.find((row) => row.chat_id === oldId)?.messages, messages);
+      assert.deepEqual(result.rows.find((row) => row.chat_id === ownerId)?.messages, messages);
+      assert.equal(result.rows.find((row) => row.chat_id === oldId)?.user_id, null);
+      assert.equal(result.rows.find((row) => row.chat_id === ownerId)?.user_id, TEST_USER);
     });
     await t.test("the user turn is running before generation and the final answer is saved as ready", { timeout: 10_000 }, async () => {
       await reset();
@@ -223,9 +308,9 @@ test("actual chat route persists approval decisions and order updates", async (t
       const chatId = randomUUID();
       const oldMessageId = randomUUID();
       await pool.query(
-        `INSERT INTO chat_agent_sessions (chat_id, messages, status, updated_at)
-         VALUES ($1, $2, 'running', now() - ($3 * interval '1 millisecond'))`,
-        [chatId, JSON.stringify([{ id: oldMessageId, role: "user", parts: [{ type: "text", text: "Earlier question" }] }]), STALE_CHAT_RUN_MS - 10_000],
+        `INSERT INTO chat_agent_sessions (chat_id, messages, status, updated_at, user_id)
+         VALUES ($1, $2, 'running', now() - ($3 * interval '1 millisecond'), $4)`,
+        [chatId, JSON.stringify([{ id: oldMessageId, role: "user", parts: [{ type: "text", text: "Earlier question" }] }]), STALE_CHAT_RUN_MS - 10_000, TEST_USER],
       );
       const next = {
         chatId,
@@ -239,9 +324,9 @@ test("actual chat route persists approval decisions and order updates", async (t
       );
       const model = new MockLanguageModelV4({
         doStream: async () => {
-          await releaseFailedChatRun(chatId, null, oldMessageId);
+          await releaseFailedChatRun(chatId, TEST_USER, oldMessageId);
           await assert.rejects(finishChatRun({
-            chatId, userId: null, runMessageId: oldMessageId,
+            chatId, userId: TEST_USER, runMessageId: oldMessageId,
             messages: [{ id: randomUUID(), role: "assistant", parts: [{ type: "text", text: "Stale answer." }] }],
             stepCount: 1, runTokenCount: 0,
           }), /checkpoint could not be saved/);

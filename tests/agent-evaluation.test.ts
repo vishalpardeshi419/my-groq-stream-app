@@ -330,7 +330,7 @@ test("the chat route streams a safe rate-limit response after provider failure",
     runChatRoute({
       question: "What is 2 + 2?",
       model,
-      anonymous: true,
+      generalMode: true,
     }),
   );
 
@@ -342,7 +342,7 @@ test("the chat route streams a safe rate-limit response after provider failure",
   assert.doesNotMatch(result.body, /remainingRequestBudgetMs|60_000/);
 });
 
-test("a valid chat ID with no existing session starts a new anonymous chat", async () => {
+test("a valid chat ID with no existing session starts a new signed-in chat", async () => {
   const model = new MockLanguageModelV4({
     doStream: async () => answerStep("A mocked answer."),
   });
@@ -350,14 +350,26 @@ test("a valid chat ID with no existing session starts a new anonymous chat", asy
     runChatRoute({
       question: "What is 2 + 2?",
       model,
-      anonymous: true,
+      generalMode: true,
     }),
   );
   assert.match(result.body, /A mocked answer\./);
-  assert.equal(result.row?.user_id, null);
+  assert.equal(result.row?.user_id, "evaluation-user");
   assert.equal(result.row?.status, "ready");
   assert.ok(result.row?.messages.some((message) => message.id === "evaluation-message"));
   assert.equal(model.doStreamCalls.length, 1);
+});
+
+test("signed-in general fallback answers after document retrieval finds no match", async () => {
+  const model = new MockLanguageModelV4({
+    doStream: async () => answerStep("A general answer."),
+  });
+  const result = await inTestEnvironment(() =>
+    runChatRoute({ question: "Hello again", model, generalMode: true }),
+  );
+  assert.equal(result.retrievals.length, 1);
+  assert.equal(model.doStreamCalls.length, 1);
+  assert.match(result.body, /A general answer\./);
 });
 
 function provider500() {
@@ -393,7 +405,7 @@ test("the chat route closes cleanly when the first model call returns 500", { ti
     doStream: async () => { throw provider500(); },
   });
   const result = await inTestEnvironment(() =>
-    runChatRoute({ question: "What is 2 + 2?", model, anonymous: true }),
+    runChatRoute({ question: "What is 2 + 2?", model, generalMode: true }),
   );
 
   assert.equal(model.doStreamCalls.length, 1);
@@ -424,7 +436,7 @@ test("the chat route preserves a successful tool result after a continuation 500
     },
   });
   const result = await inTestEnvironment(() =>
-    runChatRoute({ question: "What is 2 + 2?", model, anonymous: true }),
+    runChatRoute({ question: "What is 2 + 2?", model, generalMode: true }),
   );
 
   assert.equal(model.doStreamCalls.length, 2);
@@ -450,7 +462,7 @@ test("the chat route persists text streamed before a provider 500", { timeout: 5
     doStream: async () => partialAnswerThen500("A partial answer."),
   });
   const result = await inTestEnvironment(() =>
-    runChatRoute({ question: "What is 2 + 2?", model, anonymous: true }),
+    runChatRoute({ question: "What is 2 + 2?", model, generalMode: true }),
   );
 
   assert.equal(model.doStreamCalls.length, 1);
@@ -494,7 +506,7 @@ test("the chat route retries a transient provider 500 before streaming", { timeo
   });
   try {
     const result = await inTestEnvironment(() =>
-      runChatRoute({ question: "What is 2 + 2?", anonymous: true }),
+      runChatRoute({ question: "What is 2 + 2?", generalMode: true }),
     );
 
     assert.equal(requests, 2);
@@ -534,7 +546,7 @@ test("the chat route fails before generation when saving the user message fails"
     runChatRoute({
       question: "What is 2 + 2?",
       model,
-      anonymous: true,
+      generalMode: true,
       expectedStatus: 500,
       databaseFailure: ({ phase }) => phase === "begin" ? databaseUnavailable() : undefined,
     }),
@@ -555,7 +567,7 @@ test("a failed final checkpoint does not hide an already streamed answer", { tim
     runChatRoute({
       question: "What is 2 + 2?",
       model,
-      anonymous: true,
+      generalMode: true,
       databaseFailure: ({ phase, messages }) => {
         if (phase !== "checkpoint") return;
         answerWriteAttempted = messages.some((message) =>
@@ -590,7 +602,7 @@ test("a second message succeeds after a failed final checkpoint", { timeout: 5_0
       question: "What is 2 + 2?",
       followUpQuestion: "What is 3 + 3?",
       model,
-      anonymous: true,
+      generalMode: true,
       databaseFailure: ({ phase }) => {
         if (phase === "checkpoint" && !failedCheckpoint) {
           failedCheckpoint = true;
@@ -616,7 +628,7 @@ test("a fresh running session still blocks a second message", { timeout: 5_000 }
   const result = await inTestEnvironment(() =>
     runChatRoute({
       question: "What is 2 + 2?",
-      anonymous: true,
+      generalMode: true,
       model,
       initialRunningAgeMs: 1_000,
       expectedStatus: 409,
@@ -637,7 +649,7 @@ test("a failed cleanup leaves the original error visible and stale recovery unbl
       question: "What is 2 + 2?",
       followUpQuestion: "What is 3 + 3?",
       followUpRunningAgeMs: STALE_CHAT_RUN_MS + 1_000,
-      anonymous: true,
+      generalMode: true,
       model,
       databaseFailure: ({ phase }) => {
         if (phase === "release") return databaseUnavailable();
@@ -676,7 +688,7 @@ test("a stale run is recoverable and its late writes cannot affect the new run",
   const result = await inTestEnvironment(() =>
     runChatRoute({
       question: "What is 2 + 2?",
-      anonymous: true,
+      generalMode: true,
       model,
       initialRunningAgeMs: STALE_CHAT_RUN_MS + 1_000,
     }),
@@ -696,7 +708,7 @@ test("a failed partial-answer checkpoint preserves the original provider failure
     runChatRoute({
       question: "What is 2 + 2?",
       model,
-      anonymous: true,
+      generalMode: true,
       databaseFailure: ({ phase, messages }) => {
         if (phase !== "checkpoint") return;
         partialWriteAttempted = messages.some((message) =>
@@ -735,7 +747,7 @@ test("a failed final tool-result checkpoint releases the session without saving 
     runChatRoute({
       question: "What is 2 + 2?",
       model,
-      anonymous: true,
+      generalMode: true,
       databaseFailure: ({ phase, messages }) => {
         if (phase === "checkpoint" && messages.some((message) =>
           message.parts.some((part) => part.type === "tool-calculator"))) {
@@ -775,7 +787,7 @@ test("the chat route preserves a tool result when continuation returns 500 befor
     runChatRoute({
       question: "What is 2 + 2?",
       model,
-      anonymous: true,
+      generalMode: true,
     }),
   );
 
@@ -810,7 +822,7 @@ test("the production route stops invalid-tool corrections at the configured limi
     runChatRoute({
       question: "What is 2 + 2?",
       model,
-      anonymous: true,
+      generalMode: true,
     }),
   );
   const repairs = result.logs.filter((entry) =>
@@ -838,7 +850,7 @@ test("the production route persists a partial response when the step limit is re
     runChatRoute({
       question: "What is 2 + 2?",
       model,
-      anonymous: true,
+      generalMode: true,
     }),
   );
 
@@ -861,7 +873,7 @@ test("the production route stops and checkpoints when the cumulative token budge
     runChatRoute({
       question: "What is 2 + 2?",
       model,
-      anonymous: true,
+      generalMode: true,
     }),
   );
 
@@ -884,7 +896,7 @@ test("the production route records user cancellation and preserves streamed part
       runChatRoute({
         question: "Explain a JavaScript closure.",
         model,
-        anonymous: true,
+        generalMode: true,
         signal: controller.signal,
       }),
     );
@@ -906,7 +918,7 @@ test("the production route reports its wall-clock timeout and stores partial out
     runChatRoute({
       question: "What is 2 + 2?",
       model,
-      anonymous: true,
+      generalMode: true,
       maxRunWallClockMs: 20,
     }),
   );

@@ -27,7 +27,7 @@ export async function runChatRoute(input: {
   question: string;
   model?: LanguageModel;
   chunks?: HybridRankedChunk<RagSearchChunk>[];
-  anonymous?: boolean;
+  generalMode?: boolean;
   retrievalError?: Error;
   expectedStatus?: number;
   signal?: AbortSignal;
@@ -58,7 +58,7 @@ export async function runChatRoute(input: {
     moduleInternals._resolveFilename = originalResolve;
   }
 
-  const userId = input.anonymous ? null : "evaluation-user";
+  const userId = "evaluation-user";
   let row: SessionRow | undefined = input.initialRunningAgeMs === undefined
     ? undefined
     : {
@@ -203,7 +203,7 @@ export async function runChatRoute(input: {
           signal: input.signal,
           body: JSON.stringify({
             chatId: CHAT_ID,
-            generalMode: input.anonymous === true,
+            generalMode: input.generalMode === true,
             message: {
               id: messageId,
               role: "user",

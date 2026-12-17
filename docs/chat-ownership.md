@@ -1,20 +1,19 @@
 # Chat ownership trust model
 
-The browser generates new chat IDs with `crypto.randomUUID()` and stores them in
-localStorage. The API accepts a valid UUID supplied by the client; it does not
-verify that the client generated it.
+Chat requires a signed-in Better Auth session. Every history read, message,
+approval and deletion checks the server-verified user ID against the chat's
+owner. Knowing a chat ID alone is not enough to access or change a chat.
+The browser generates new chat IDs with `crypto.randomUUID()` and stores them
+per signed-in user in localStorage.
 
-Signed-in chats are scoped by the server-verified user ID. Anonymous chats use
-`user_id = NULL`, so possession of the chat ID is effectively the credential:
-another anonymous caller who knows it can read, continue, or delete that chat.
-Pending approval IDs are returned with the chat and can also be used to submit
-approval decisions. Document retrieval still requires sign-in.
+Anonymous chats created before sign-in was required remain in the database with
+no owner, but cannot be read, continued, approved, deleted through the chat API,
+or claimed by signing in. Users must start a new signed-in chat. This avoids
+letting someone who knows an old chat ID claim its history.
 
-The ID may leak through browser storage, scripts, extensions, shared devices,
-request URLs, or logs. Randomness reduces guessing risk but does not protect a
-leaked ID.
-
-A small next step is to issue an authenticated, HttpOnly, Secure, SameSite
-session cookie and bind anonymous chats to that session server-side, checking
-the binding on reads, messages, deletion, and approvals. This is a proposal,
-not the current behavior.
+This protects against chat-ID disclosure, not a stolen authenticated session,
+malicious browser scripts or extensions acting as the user, a compromised
+account or server, or access to the database and logs. Shared devices should
+sign out. Protect authentication secrets and use HTTPS in production.
+An authenticated user can also infer that a particular chat ID is already in
+use by attempting to start a new chat with it; this does not reveal its history.

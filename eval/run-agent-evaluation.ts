@@ -495,12 +495,13 @@ async function evaluateTask(task: AgentTask, trace: TraceEvent[]): Promise<strin
       assert.ok(trace.some((event) => event.event === "tool_error" && event.tool === "calculator"));
       const model = new MockLanguageModelV4({
         doStream: [
+          textStep(JSON.stringify({ needs_split: false, sub_queries: [task.input] })),
           toolCallStep({ tool: "calculator", input: { expression: 42 } }, 1),
           toolCallStep({ tool: "calculator", input: { expression: 42 } }, 2),
           textStep("Unexpected extra model step."),
         ],
       });
-      const result = await runChatRoute({ question: task.input, model, anonymous: true });
+      const result = await runChatRoute({ question: task.input, model, generalMode: true });
       addRouteToolTrace(result.events, trace);
       const repairs = result.logs.filter((entry) => entry.event === "agent.tool_call.repaired");
       trace.push({ event: "repairs", output: repairs });
@@ -509,7 +510,7 @@ async function evaluateTask(task: AgentTask, trace: TraceEvent[]): Promise<strin
       trace.push({ event: "answer", output: answer });
       assert.equal(repairs.length, MAX_TOOL_REPAIR_ATTEMPTS);
       assert.equal(result.logs.some((entry) => entry.event === "agent.tool.started" && entry.toolName === "calculator"), false);
-      assert.equal(model.doStreamCalls.length, MAX_TOOL_REPAIR_ATTEMPTS);
+      assert.equal(model.doStreamCalls.length, MAX_TOOL_REPAIR_ATTEMPTS + 1);
       const correctionCalls = trace.filter((event) => event.event === "tool_call" && event.tool === "report_tool_error");
       assert.equal(correctionCalls.length, MAX_TOOL_REPAIR_ATTEMPTS);
       assert.equal(object(correctionCalls.at(-1)?.input).exhausted, true);

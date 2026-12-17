@@ -209,16 +209,15 @@ export default function ChatComponent() {
   }, [auditMetrics, messages, status]);
 
   useEffect(() => {
-    if (isAuthPending) return;
+    if (isAuthPending || !authSession?.user.id) return;
 
-    const ownerKey = authSession?.user.id ?? "anonymous";
-    const storageKey = authSession?.user.id
-      ? `groq-stream-chat-id:${authSession.user.id}`
-      : "groq-stream-chat-id";
+    const ownerKey = authSession.user.id;
+    const storageKey = `groq-stream-chat-id:${ownerKey}`;
     const savedChatId = window.localStorage.getItem(storageKey);
     const nextChatId = savedChatId ?? window.crypto.randomUUID();
     window.localStorage.setItem(storageKey, nextChatId);
-    fetch(`/api/chat?chatId=${encodeURIComponent(nextChatId)}`)
+    const controller = new AbortController();
+    fetch(`/api/chat?chatId=${encodeURIComponent(nextChatId)}`, { signal: controller.signal })
       .then(async (response) => {
         if (!response.ok) {
           throw new Error("Unable to load the saved conversation.");
@@ -226,10 +225,13 @@ export default function ChatComponent() {
         return (await response.json()) as { messages: ChatMessage[] };
       })
       .then(({ messages: savedMessages }) => {
+        if (controller.signal.aborted) return;
         setMessages(savedMessages);
         setRestoreError("");
       })
       .catch((restoreError: unknown) => {
+        if (controller.signal.aborted) return;
+        setMessages([]);
         setRestoreError(
           restoreError instanceof Error
             ? restoreError.message
@@ -237,9 +239,11 @@ export default function ChatComponent() {
         );
       })
       .finally(() => {
+        if (controller.signal.aborted) return;
         setChatId(nextChatId);
         setLoadedOwnerKey(ownerKey);
       });
+    return () => controller.abort();
   }, [authSession?.user.id, isAuthPending, setMessages]);
 
   const isRestoring =
@@ -374,6 +378,24 @@ export default function ChatComponent() {
     }
   }
 
+  if (isAuthPending || !authSession) {
+    return (
+      <main className="flex min-h-dvh items-center justify-center bg-[#090c12] p-6 text-slate-100">
+        {isAuthPending ? (
+          <p role="status">Checking session...</p>
+        ) : (
+          <div className="space-y-3 text-center">
+            <p>Sign in to use chat.</p>
+            <p className="text-sm text-slate-400">
+              Previous anonymous chats are no longer accessible.
+            </p>
+            <a href="/login" className="text-blue-400 hover:text-blue-300">Sign in</a>
+          </div>
+        )}
+      </main>
+    );
+  }
+
   return (
     <div className="relative flex h-dvh justify-center overflow-hidden bg-[#090c12]">
       {isLogsOpen && (
@@ -484,8 +506,6 @@ export default function ChatComponent() {
                 {generalMode
                   ? "Document answers take priority; general knowledge is used only when no relevant document chunk is found."
                   : "Document-grounded mode is active. Unsupported questions receive an explicit abstention."}
-                {!authSession && !generalMode &&
-                  " Sign in to ask questions about your documents."}
               </p>
               <label className="mt-1 flex items-start gap-2 sm:justify-end">
                 <input
@@ -508,7 +528,7 @@ export default function ChatComponent() {
         </div>
       </header>
 
-      {auditMetrics && (
+      {!isRestoring && auditMetrics && (
         <section
           aria-label="Latest request token metrics"
           aria-live="polite"
@@ -553,7 +573,7 @@ export default function ChatComponent() {
             Loading conversation
           </div>
         )}
-        {messages
+        {(isRestoring ? [] : messages)
           .filter(
             (message) =>
               message.role !== "assistant" ||
@@ -872,7 +892,7 @@ export default function ChatComponent() {
           </div>
         )}
 
-        {(error || restoreError) && (
+        {!isRestoring && (error || restoreError) && (
           <div className="rounded-xl border border-red-900/70 bg-red-950/60 p-3 text-sm text-red-200">
             {restoreError || "Stream connection failed. Please try again."}
           </div>

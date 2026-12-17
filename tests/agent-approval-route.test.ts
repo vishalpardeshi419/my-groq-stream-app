@@ -153,6 +153,7 @@ function installHarness(row: SessionRow, signedInUserId: string | null) {
         parameters[0] === state.row.chat_id) {
       const error = new DatabaseError("duplicate key", 0, "error");
       error.code = "23505";
+      error.constraint = "chat_agent_sessions_pkey";
       throw error;
     }
     if (statement.startsWith("UPDATE chat_agent_sessions")) {
@@ -203,8 +204,8 @@ function installHarness(row: SessionRow, signedInUserId: string | null) {
   };
 
   const pool = getDatabasePool();
-  mock.method(pool, "query", run as never);
-  mock.method(pool, "connect", (async () => ({
+  const query = mock.method(pool, "query", run as never);
+  const connect = mock.method(pool, "connect", (async () => ({
     query: run,
     release() {},
   })) as never);
@@ -212,7 +213,7 @@ function installHarness(row: SessionRow, signedInUserId: string | null) {
     signedInUserId ? { user: { id: signedInUserId } } : null,
   );
   mock.method(console, "info", () => {});
-  return state;
+  return Object.assign(state, { query, connect });
 }
 
 function post(body: unknown) {
@@ -596,7 +597,7 @@ test("route: approvals are owner scoped — another user or an anonymous caller 
       approvalResponses: [decision(shippedCall, true)],
     });
 
-    assert.equal(response.status, 409, String(caller));
+    assert.equal(response.status, caller ? 409 : 401, String(caller));
     assert.equal(currentRecord().status, originalRecord.status);
     assert.equal(state.row.status, "awaiting_approval");
     assert.equal(state.row.user_id, OWNER);
@@ -620,7 +621,29 @@ test("route: a signed-in user cannot resume an anonymous session", async () => {
   assert.equal(state.row.status, "awaiting_approval");
 });
 
-test("route: knowing another anonymous chat ID permits reading and continuing it", async () => {
+test("route: a signed-in owner can read their chat", async () => {
+  const state = installHarness(pendingSession([shippedCall]), OWNER);
+  const response = await GET(new Request(`http://localhost/api/chat?chatId=${CHAT_ID}`));
+  assert.equal(response.status, 200);
+  assert.deepEqual((await response.json() as { messages: UIMessage[] }).messages, state.row.messages);
+});
+
+test("route: signing in does not claim an old anonymous chat", async () => {
+  const state = installHarness(pendingSession([], { user_id: null, status: "ready" }), OWNER);
+  const original = structuredClone(state.row);
+  const read = await GET(new Request(`http://localhost/api/chat?chatId=${CHAT_ID}`));
+  assert.equal(read.status, 200);
+  assert.deepEqual((await read.json() as { messages: UIMessage[] }).messages, []);
+  const response = await post({
+    chatId: CHAT_ID,
+    generalMode: true,
+    message: { id: "m1", role: "user", parts: [{ type: "text", text: "Hello" }] },
+  });
+  assert.equal(response.status, 409);
+  assert.deepEqual(state.row, original);
+});
+
+test("route: anonymous requests cannot read, change, delete, or approve any chat", async () => {
   const anonymousChat = pendingSession([], { user_id: null, status: "ready" });
   anonymousChat.messages = [{
     id: "original-message",
@@ -628,26 +651,31 @@ test("route: knowing another anonymous chat ID permits reading and continuing it
     parts: [{ type: "text", text: "Original anonymous message." }],
   }];
   const state = installHarness(anonymousChat, null);
-
-  const read = await GET(new Request(`http://localhost/api/chat?chatId=${CHAT_ID}`));
-  assert.equal(read.status, 200);
-  const restored = await read.json() as { messages: UIMessage[] };
-  assert.deepEqual(restored.messages, anonymousChat.messages);
-
-  const response = await post({
-    chatId: CHAT_ID,
-    generalMode: true,
-    message: {
-      id: "other-anonymous-message",
-      role: "user",
-      parts: [{ type: "text", text: "Update demo order 999 to shipped." }],
-    },
-  });
-  const body = await response.text();
-  assert.equal(response.status, 200);
-  assert.match(body, /not found/i);
-  assert.ok(state.row.messages.some((message) => message.id === "other-anonymous-message"));
-  assert.equal(state.row.user_id, null);
+  const original = structuredClone(state.row);
+  for (const chatId of [CHAT_ID, "00000000-0000-4000-8000-0000000000a2"]) {
+    for (const cookie of ["", "invalid=session", "invalid=tampered"]) {
+      const headers = { cookie, "content-type": "application/json" };
+      const url = `http://localhost/api/chat?chatId=${chatId}`;
+      const bodies = [
+        { chatId, message: { id: "m1", role: "user", parts: [{ type: "text", text: "Hello" }] } },
+        { chatId, approvalResponses: [decision(shippedCall, true)] },
+      ];
+      const responses = [
+        await GET(new Request(url, { headers })),
+        await DELETE(new Request(url, { method: "DELETE", headers })),
+        ...await Promise.all(bodies.map((body) => POST(new Request(url, {
+          method: "POST", headers, body: JSON.stringify(body),
+        })))),
+      ];
+      for (const response of responses) {
+        assert.equal(response.status, 401);
+        assert.deepEqual(await response.json(), { error: "Sign in to use chat." });
+      }
+    }
+  }
+  assert.deepEqual(state.row, original);
+  assert.equal(state.query.mock.calls.length, 0);
+  assert.equal(state.connect.mock.calls.length, 0);
 });
 
 test("route: another owner cannot read or continue a signed-in user's chat ID", async () => {
@@ -666,7 +694,7 @@ test("route: another owner cannot read or continue a signed-in user's chat ID", 
       parts: [{ type: "text", text: "Hello" }],
     },
   });
-  assert.equal(response.status, 500);
+  assert.equal(response.status, 409);
   assert.match(JSON.stringify(await response.json()), /unable to start the chat session/i);
   assert.equal(state.row.user_id, OWNER);
   assert.equal(state.row.messages.some((message) => message.id === "other-user-message"), false);
@@ -696,7 +724,7 @@ test("route: missing and malformed chat IDs are rejected before authentication",
 });
 
 test("route: a valid unknown chat ID returns an empty history", async () => {
-  installHarness(pendingSession([shippedCall]), null);
+  installHarness(pendingSession([shippedCall]), OWNER);
   const response = await GET(new Request(
     "http://localhost/api/chat?chatId=00000000-0000-4000-8000-0000000000a2",
   ));
@@ -706,10 +734,7 @@ test("route: a valid unknown chat ID returns an empty history", async () => {
   assert.equal(result.status, "ready");
 });
 
-// Characterization of the authorization caveat in the deliverable notes: an
-// anonymous session has no owner, so the chatId (plus approval ID) is the only
-// credential. If anonymous approval is ever restricted, update this test.
-test("route (characterization): an anonymous caller who knows the chatId and approval ID can resume an anonymous session", async () => {
+test("route: old anonymous approvals cannot be resumed", async () => {
   const state = installHarness(
     pendingSession([shippedCall], { user_id: null }),
     null,
@@ -719,11 +744,9 @@ test("route (characterization): an anonymous caller who knows the chatId and app
     chatId: CHAT_ID,
     approvalResponses: [decision(shippedCall, true)],
   });
-  await response.text();
-
-  assert.equal(response.status, 200);
-  assert.equal(currentRecord().status, "shipped");
-  assert.equal(state.row.status, "ready");
+  assert.equal(response.status, 401);
+  assert.equal(currentRecord().status, originalRecord.status);
+  assert.equal(state.row.status, "awaiting_approval");
 });
 
 test("route: malformed approval requests are rejected with 400 before touching the session", async () => {

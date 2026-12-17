@@ -246,9 +246,12 @@ export async function GET(req: Request) {
 
   try {
     const authSession = await auth.api.getSession({ headers: req.headers });
+    if (!authSession?.user.id) {
+      return Response.json({ error: "Sign in to use chat." }, { status: 401 });
+    }
     const session = await getChatSession(
       chatIdResult.data,
-      authSession?.user.id ?? null,
+      authSession.user.id,
     );
     return Response.json(
       session ?? {
@@ -283,10 +286,13 @@ export async function DELETE(req: Request) {
     );
   }
 
-  let userId: string | null;
+  let userId: string;
   try {
     const authSession = await auth.api.getSession({ headers: req.headers });
-    userId = authSession?.user.id ?? null;
+    if (!authSession?.user.id) {
+      return Response.json({ error: "Sign in to use chat." }, { status: 401 });
+    }
+    userId = authSession.user.id;
   } catch (error) {
     logStructuredEvent("chat.session.authentication.error", {
       chatId: chatIdResult.data,
@@ -345,10 +351,13 @@ export async function POST(req: Request) {
   }
 
   const { chatId } = parsedBody.data;
-  let userId: string | null;
+  let userId: string;
   try {
     const authSession = await auth.api.getSession({ headers: req.headers });
-    userId = authSession?.user.id ?? null;
+    if (!authSession?.user.id) {
+      return Response.json({ error: "Sign in to use chat." }, { status: 401 });
+    }
+    userId = authSession.user.id;
   } catch (error) {
     logStructuredEvent("chat.session.authentication.error", {
       chatId,
@@ -604,7 +613,8 @@ export async function POST(req: Request) {
         });
         documentAbstain =
           answerPath === "not-in-document" ||
-          !shouldVerifyDocumentCitations(retrieval.coveredSubQueries.length);
+          (answerPath === "document" &&
+            !shouldVerifyDocumentCitations(retrieval.coveredSubQueries.length));
         if (answerPath === "general") {
           documentMode = false;
         } else if (answerPath === "document") {
@@ -776,6 +786,10 @@ export async function POST(req: Request) {
         { error: error.message },
         { status: 409 },
       );
+    }
+    if (error instanceof DatabaseError && error.code === "23505" &&
+        error.constraint === "chat_agent_sessions_pkey") {
+      return Response.json({ error: "Unable to start the chat session." }, { status: 409 });
     }
     if (isDatabaseFailure(error)) {
       logStructuredEvent("chat.session.persistence.error", {

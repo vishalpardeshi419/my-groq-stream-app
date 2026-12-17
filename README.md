@@ -76,7 +76,8 @@ npm run db:seed-orders
 The order integration tests require a dedicated PostgreSQL database. The store
 test creates and drops a uniquely named schema. The chat-route test deletes
 orders, approvals, and sessions in the test database before and after each
-case, so use a dedicated database whose name starts with `orders_chat_test_`.
+case, and removes its test user fixtures, so use a dedicated database whose name
+starts with `orders_chat_test_`.
 Apply migrations to it, then set `TEST_DATABASE_URL` before running:
 
 ```bash
@@ -95,10 +96,10 @@ change so pending approvals detect conflicts.
 
 The migration runner creates Better Auth tables and adds a nullable `user_id` to
 `chat_agent_sessions`. Existing anonymous rows remain in place with `user_id = NULL`;
-they remain accessible only through the existing anonymous chat-ID flow and are not
-automatically claimed by a newly signed-in account. New authenticated chats are
-stored under the user ID from the server-verified session. The migration deliberately
-does not make `user_id` non-null.
+they are inaccessible through the chat API and are not automatically claimed by a
+newly signed-in account. Chat now requires sign-in. New chats are stored under the
+user ID from the server-verified session. The migration deliberately does not make
+`user_id` non-null.
 
 In Google Cloud Console, create an OAuth 2.0 Web application client, configure the
 authorized JavaScript origin as `http://localhost:3000` (and the production origin),
@@ -312,12 +313,12 @@ extension.
 - Document answers use only relevant merged excerpts, preserve partial coverage gaps, and are buffered until generation finishes. Citation labels map to the source file/page/section and are shown only for cited chunks. Answers with missing or invalid factual citations are retried once with stricter instructions and are never silently presented as verified. Every response identifies whether it uses document sources or general knowledge.
 - Questions are logged with original and cleaned text, intent, route, decomposition decision, sub-queries, per-query top scores and coverage, final citation count, model-call status, and latency. A single focused topic skips decomposition; compound or comparison questions make one decomposition call, capped at four sub-queries. Malformed, unrelated, or excessive decomposition results fall back to the cleaned original question. Previous chat turns are not used as document evidence.
 - The chat client sends only the latest user message and chat ID. The API loads the
-  server-owned transcript scoped to that chat's authenticated owner (or existing
-  anonymous session), validates and appends the new message under a database row
+  server-owned transcript scoped to that chat's authenticated owner, validates and
+  appends the new message under a database row
   lock, and builds model context from that trusted history. Tool approvals use a separate compact decision payload;
   the server applies it to the saved pending tool call rather than accepting a
   client-resubmitted transcript.
-- **Clear chat** at the top confirms before deleting the current saved transcript. Deletion is scoped to the signed-in owner (or anonymous session) and is refused while a response is running.
+- **Clear chat** at the top confirms before deleting the current saved transcript. Deletion is scoped to the signed-in owner and is refused while a response is running.
 - Repeated message IDs are rejected, so retried requests cannot append or run the
   same user message twice. History remains in `chat_agent_sessions`; no separate
   message table is used.
