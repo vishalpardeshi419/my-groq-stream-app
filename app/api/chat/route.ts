@@ -945,9 +945,11 @@ export async function POST(req: Request) {
         MAX_TOOL_STEPS - runState.stepCount,
       );
       const wallClockController = new AbortController();
+      const maxRunWallClockMs =
+        getChatTestOverrides()?.maxRunWallClockMs ?? MAX_RUN_WALL_CLOCK_MS;
       const remainingWallClockMs = Math.max(
         0,
-        MAX_RUN_WALL_CLOCK_MS - (Date.now() - startedAt),
+        maxRunWallClockMs - (Date.now() - startedAt),
       );
       const wallClockTimer = setTimeout(() => {
         wallClockExceeded = true;
@@ -1607,12 +1609,12 @@ export async function POST(req: Request) {
 
           if (wallClockExceeded) {
             const timeoutNotice = `\n\nThis run reached its ${Math.ceil(
-              MAX_RUN_WALL_CLOCK_MS / 1_000,
+              maxRunWallClockMs / 1_000,
             )}-second time limit. The text above is partial; tell me whether you want me to continue.`;
             logStructuredEvent("agent.run.wall_clock_exceeded", {
               requestId,
               chatId,
-              maxRunWallClockMs: MAX_RUN_WALL_CLOCK_MS,
+              maxRunWallClockMs,
               partialCharacters: partialResponse.length,
             });
             appendRunNotice(timeoutNotice);
@@ -1976,7 +1978,7 @@ export async function POST(req: Request) {
                 chatId,
                 providerRetryBudgetMs: Math.max(
                   0,
-                  startedAt + MAX_RUN_WALL_CLOCK_MS - Date.now(),
+                  startedAt + maxRunWallClockMs - Date.now(),
                 ),
                 estimatedInputTokens: countTokens(
                   `${GENERAL_MODE_SYSTEM_PROMPT}\n${documentQuestionText}`,

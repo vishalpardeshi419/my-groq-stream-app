@@ -23,11 +23,13 @@ const CHAT_ID = "00000000-0000-4000-8000-000000000001";
 
 export async function runChatRoute(input: {
   question: string;
-  model: LanguageModel;
+  model?: LanguageModel;
   chunks?: HybridRankedChunk<RagSearchChunk>[];
   anonymous?: boolean;
   retrievalError?: Error;
   expectedStatus?: number;
+  signal?: AbortSignal;
+  maxRunWallClockMs?: number;
 }) {
   const moduleInternals = Module as unknown as {
     _resolveFilename: (request: string, ...rest: unknown[]) => string;
@@ -121,6 +123,7 @@ export async function runChatRoute(input: {
     return await withChatTestOverrides({
       model: input.model,
       orderStore,
+      maxRunWallClockMs: input.maxRunWallClockMs,
       onDocumentToolResult: (event) => documentToolResults.push(event),
       retrieve: async (request) => {
         retrievals.push({ userId: request.userId, query: request.query, topK: request.topK });
@@ -142,6 +145,7 @@ export async function runChatRoute(input: {
       const response = await POST(new Request("http://localhost/api/chat", {
         method: "POST",
         headers: { "content-type": "application/json" },
+        signal: input.signal,
         body: JSON.stringify({
           chatId: CHAT_ID,
           generalMode: input.anonymous === true,

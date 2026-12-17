@@ -7,6 +7,7 @@ type ChatTestOverrides = {
   model?: LanguageModel;
   retrieve?: typeof retrieveDocumentChunksWithTrace;
   orderStore?: OrderStore;
+  maxRunWallClockMs?: number;
   onDocumentToolResult?: (event: {
     tool: "search_docs";
     input: { query: string; top_k: number };

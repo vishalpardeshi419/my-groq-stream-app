@@ -1,10 +1,20 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import test from "node:test";
+import test, { mock } from "node:test";
 import { MockLanguageModelV4, simulateReadableStream } from "ai/test";
+import type { LanguageModelV4StreamPart } from "@ai-sdk/provider";
 import { agentTasks } from "../eval/agent-tasks";
 import { runChatRoute } from "../eval/agent-route-harness";
+import {
+  MAX_RUN_TOKENS,
+  MAX_TOOL_REPAIR_ATTEMPTS,
+  MAX_TOOL_STEPS,
+} from "../lib/chat-tool-config";
 import { getChatTestOverrides, withChatTestOverrides } from "../lib/chat-test-context";
+import {
+  ProviderRateLimitError,
+  PROVIDER_RATE_LIMIT_MESSAGE,
+} from "../lib/llm";
 
 type Event = {
   event: string;
@@ -31,6 +41,74 @@ function answerStep(text: string) {
       }, finishReason: { unified: "stop" as const, raw: "stop" } },
     ] }),
   };
+}
+
+function toolCallStep(
+  toolName: string,
+  toolCallId: string,
+  input: unknown,
+  inputTokens = 10,
+) {
+  return {
+    stream: simulateReadableStream({ chunks: [
+      { type: "stream-start" as const, warnings: [] },
+      {
+        type: "tool-call" as const,
+        toolCallId,
+        toolName,
+        input: JSON.stringify(input),
+      },
+      { type: "finish" as const, usage: {
+        inputTokens: {
+          total: inputTokens,
+          noCache: inputTokens,
+          cacheRead: 0,
+          cacheWrite: 0,
+        },
+        outputTokens: { total: 5, text: 5, reasoning: 0 },
+      }, finishReason: { unified: "tool-calls" as const, raw: "tool_calls" } },
+    ] }),
+  };
+}
+
+function stalledAnswerModel() {
+  return new MockLanguageModelV4({
+    doStream: async ({ abortSignal }) => ({
+      stream: new ReadableStream<LanguageModelV4StreamPart>({
+        start(controller) {
+          controller.enqueue({ type: "stream-start", warnings: [] });
+          controller.enqueue({ type: "text-start", id: "partial" });
+          controller.enqueue({
+            type: "text-delta",
+            id: "partial",
+            delta: "Partial answer.",
+          });
+          const errorAfterAbort = () => {
+            controller.error(abortSignal?.reason);
+          };
+          if (abortSignal?.aborted) {
+            errorAfterAbort();
+          } else {
+            abortSignal?.addEventListener("abort", errorAfterAbort, {
+              once: true,
+            });
+          }
+        },
+      }),
+    }),
+  });
+}
+
+async function inTestEnvironment<T>(run: () => Promise<T>) {
+  const env: Record<string, string | undefined> = process.env;
+  const original = env.NODE_ENV;
+  env.NODE_ENV = "test";
+  try {
+    return await run();
+  } finally {
+    if (original === undefined) delete env.NODE_ENV;
+    else env.NODE_ENV = original;
+  }
 }
 
 const closureChunk = {
@@ -238,6 +316,360 @@ test("document tool failure returns a service error without generating an answer
     if (original === undefined) delete env.NODE_ENV;
     else env.NODE_ENV = original;
   }
+});
+
+test("the chat route streams a safe rate-limit response after provider failure", async () => {
+  const providerError = new ProviderRateLimitError(60_000, 1_000);
+  const model = new MockLanguageModelV4({
+    doStream: async () => {
+      throw providerError;
+    },
+  });
+  const result = await inTestEnvironment(() =>
+    runChatRoute({
+      question: "What is 2 + 2?",
+      model,
+      anonymous: true,
+    }),
+  );
+
+  assert.equal(model.doStreamCalls.length, 1);
+  assert.ok(result.body.includes(PROVIDER_RATE_LIMIT_MESSAGE));
+  assert.ok(result.logs.some((entry) =>
+    entry.event === "chat.generation.error" &&
+    entry.providerErrorCategory === "rate-limit"));
+  assert.doesNotMatch(result.body, /remainingRequestBudgetMs|60_000/);
+});
+
+function provider500() {
+  return Object.assign(new Error("private provider failure"), { statusCode: 500 });
+}
+
+function partialAnswerThen500(text: string) {
+  return {
+    stream: simulateReadableStream({ chunks: [
+      { type: "stream-start" as const, warnings: [] },
+      { type: "text-start" as const, id: "partial" },
+      { type: "text-delta" as const, id: "partial", delta: text },
+      { type: "error" as const, error: provider500() },
+    ] }),
+  };
+}
+
+function assertClosedStream(result: Awaited<ReturnType<typeof runChatRoute>>) {
+  assert.match(result.body, /data: \[DONE\]\s*$/);
+  assert.ok(result.events.some((event) =>
+    event.type === "data-token-audit" &&
+    event.data !== null && typeof event.data === "object" &&
+    "status" in event.data && event.data.status === "failed"));
+  assert.ok(result.logs.some((entry) =>
+    entry.event === "chat.generation.error" &&
+    entry.providerErrorStatusCode === 500));
+  assert.ok(result.row);
+  assert.equal(result.row.status, "ready");
+}
+
+test("the chat route closes cleanly when the first model call returns 500", { timeout: 5_000 }, async () => {
+  const model = new MockLanguageModelV4({
+    doStream: async () => { throw provider500(); },
+  });
+  const result = await inTestEnvironment(() =>
+    runChatRoute({ question: "What is 2 + 2?", model, anonymous: true }),
+  );
+
+  assert.equal(model.doStreamCalls.length, 1);
+  assertClosedStream(result);
+  assert.match(result.body, /unexpected error/i);
+  assert.doesNotMatch(result.body, /private provider failure/);
+  assert.ok(result.events.some((event) => event.type === "error"));
+  assert.deepEqual(
+    result.events.filter((event) => event.type === "text-delta").map((event) => event.delta),
+    ["The assistant encountered an unexpected error. Please try again."],
+  );
+  const savedText = result.row?.messages
+    .filter((message) => message.role === "assistant")
+    .flatMap((message) => message.parts)
+    .filter((part) => part.type === "text")
+    .map((part) => part.text);
+  assert.deepEqual(savedText, []);
+});
+
+test("the chat route preserves a successful tool result after a continuation 500", { timeout: 5_000 }, async () => {
+  let calls = 0;
+  const model = new MockLanguageModelV4({
+    doStream: async () => {
+      if (++calls === 1) {
+        return toolCallStep("calculator", "calculator-500", { expression: "2 + 2" });
+      }
+      return partialAnswerThen500("Partial tool answer.");
+    },
+  });
+  const result = await inTestEnvironment(() =>
+    runChatRoute({ question: "What is 2 + 2?", model, anonymous: true }),
+  );
+
+  assert.equal(model.doStreamCalls.length, 2);
+  assertClosedStream(result);
+  assert.match(result.body, /model could not finish/i);
+  assert.match(result.body, /calculator/);
+  assert.match(result.body, /4/);
+  assert.ok(result.row?.messages.some((message) =>
+    message.role === "assistant" &&
+    message.parts.some((part) =>
+      part.type === "tool-calculator" && part.state === "output-available" &&
+      JSON.stringify(part.output).includes("4"))));
+  assert.ok(result.row?.messages.some((message) =>
+    message.role === "assistant" && message.parts.some((part) =>
+      part.type === "text" && part.text.includes("Partial tool answer."))));
+  assert.ok(result.events.some((event) => event.type === "tool-output-available"));
+  assert.ok(result.events.some((event) =>
+    event.type === "text-delta" && event.delta === "Partial tool answer."));
+});
+
+test("the chat route persists text streamed before a provider 500", { timeout: 5_000 }, async () => {
+  const model = new MockLanguageModelV4({
+    doStream: async () => partialAnswerThen500("A partial answer."),
+  });
+  const result = await inTestEnvironment(() =>
+    runChatRoute({ question: "What is 2 + 2?", model, anonymous: true }),
+  );
+
+  assert.equal(model.doStreamCalls.length, 1);
+  assertClosedStream(result);
+  assert.match(result.body, /unexpected error/i);
+  assert.ok(result.events.some((event) =>
+    event.type === "text-delta" && event.delta === "A partial answer."));
+  assert.ok(result.row?.messages.some((message) =>
+    message.role === "assistant" &&
+    message.parts.some((part) =>
+      part.type === "text" && part.text.includes("A partial answer."))));
+});
+
+test("the chat route retries a transient provider 500 before streaming", { timeout: 5_000 }, async () => {
+  const env = process.env;
+  const originalGroqKey = env.GROQ_API_KEY;
+  const originalOpenAiKey = env.OPENAI_API_KEY;
+  const originalFaultMode = env.LLM_FAULT_MODE;
+  env.GROQ_API_KEY = "test-key-not-sent";
+  delete env.OPENAI_API_KEY;
+  delete env.LLM_FAULT_MODE;
+  let requests = 0;
+  mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
+    assert.match(String(input), /^https:\/\/api\.groq\.com\/openai\/v1\/chat\/completions$/);
+    requests += 1;
+    if (requests === 1) {
+      return Response.json(
+        { error: { message: "temporary provider error", type: "server_error" } },
+        { status: 500, headers: { "retry-after-ms": "0" } },
+      );
+    }
+    assert.equal(requests, 2);
+    const chunks = [
+      { choices: [{ index: 0, delta: { content: "The answer is 4." }, finish_reason: null }] },
+      { choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+    ];
+    return new Response(
+      `${chunks.map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`).join("")}data: [DONE]\n\n`,
+      { headers: { "content-type": "text/event-stream" } },
+    );
+  });
+  try {
+    const result = await inTestEnvironment(() =>
+      runChatRoute({ question: "What is 2 + 2?", anonymous: true }),
+    );
+
+    assert.equal(requests, 2);
+    assert.match(result.body, /data: \[DONE\]\s*$/);
+    assert.ok(result.events.some((event) =>
+      event.type === "text-delta" && event.delta === "The answer is 4."));
+    assert.ok(result.events.some((event) =>
+      event.type === "data-token-audit" &&
+      event.data !== null && typeof event.data === "object" &&
+      "status" in event.data && event.data.status === "completed"));
+    assert.ok(result.logs.some((entry) =>
+      entry.event === "llm.provider.retry" &&
+      entry.providerErrorStatusCode === 500));
+    assert.equal(result.row?.status, "ready");
+    assert.ok(result.row?.messages.some((message) =>
+      message.role === "assistant" &&
+      message.parts.some((part) =>
+        part.type === "text" && part.text.includes("The answer is 4."))));
+  } finally {
+    mock.restoreAll();
+    if (originalGroqKey === undefined) delete env.GROQ_API_KEY;
+    else env.GROQ_API_KEY = originalGroqKey;
+    if (originalOpenAiKey === undefined) delete env.OPENAI_API_KEY;
+    else env.OPENAI_API_KEY = originalOpenAiKey;
+    if (originalFaultMode === undefined) delete env.LLM_FAULT_MODE;
+    else env.LLM_FAULT_MODE = originalFaultMode;
+  }
+});
+
+test("the chat route preserves a tool result when continuation returns 500 before streaming", { timeout: 5_000 }, async () => {
+  let modelCalls = 0;
+  const model = new MockLanguageModelV4({
+    doStream: async () => {
+      modelCalls += 1;
+      if (modelCalls === 1) {
+        return toolCallStep("calculator", "calculator-result", {
+          expression: "2 + 2",
+        });
+      }
+      throw provider500();
+    },
+  });
+  const result = await inTestEnvironment(() =>
+    runChatRoute({
+      question: "What is 2 + 2?",
+      model,
+      anonymous: true,
+    }),
+  );
+
+  assert.equal(model.doStreamCalls.length, 2);
+  assertClosedStream(result);
+  assert.match(result.body, /successful tool result/i);
+  assert.match(result.body, /model could not finish/i);
+  assert.match(result.body, /calculator/);
+  assert.match(result.body, /4/);
+  assert.doesNotMatch(result.body, /private provider failure/);
+  assert.ok(result.row?.messages.some((message) =>
+    message.role === "assistant" && message.parts.some((part) =>
+      part.type === "tool-calculator" && part.state === "output-available" &&
+      JSON.stringify(part.output).includes("4"))));
+  assert.ok(result.events.some((event) => event.type === "tool-output-available"));
+  assert.ok(result.logs.some((entry) =>
+    entry.event === "agent.tool_result.fallback_used" &&
+    entry.reason === "continuation-error"));
+});
+
+test("the production route stops invalid-tool corrections at the configured limit", async () => {
+  let modelCalls = 0;
+  const model = new MockLanguageModelV4({
+    doStream: async () => {
+      modelCalls += 1;
+      return toolCallStep("calculator", `invalid-${modelCalls}`, {
+        expression: 4,
+      });
+    },
+  });
+  const result = await inTestEnvironment(() =>
+    runChatRoute({
+      question: "What is 2 + 2?",
+      model,
+      anonymous: true,
+    }),
+  );
+  const repairs = result.logs.filter((entry) =>
+    entry.event === "agent.tool_call.repaired");
+
+  assert.equal(model.doStreamCalls.length, MAX_TOOL_REPAIR_ATTEMPTS);
+  assert.equal(repairs.length, MAX_TOOL_REPAIR_ATTEMPTS);
+  assert.ok(repairs.at(-1)?.exhausted);
+  assert.ok(result.logs.some((entry) =>
+    entry.event === "agent.tool_call.correction_limit_reached"));
+  assert.match(result.body, /two corrections/i);
+});
+
+test("the production route persists a partial response when the step limit is reached", async () => {
+  let modelCalls = 0;
+  const model = new MockLanguageModelV4({
+    doStream: async () => {
+      modelCalls += 1;
+      return toolCallStep("calculator", `step-${modelCalls}`, {
+        expression: `${modelCalls} + 1`,
+      });
+    },
+  });
+  const result = await inTestEnvironment(() =>
+    runChatRoute({
+      question: "What is 2 + 2?",
+      model,
+      anonymous: true,
+    }),
+  );
+
+  assert.equal(model.doStreamCalls.length, MAX_TOOL_STEPS);
+  assert.ok(result.logs.some((entry) =>
+    entry.event === "agent.run.step_limit_exceeded"));
+  assert.match(result.body, /step limit/i);
+  assert.ok(result.row);
+  assert.equal(result.row?.status, "ready");
+  assert.ok(result.row?.step_count >= MAX_TOOL_STEPS);
+});
+
+test("the production route stops and checkpoints when the cumulative token budget is exhausted", async () => {
+  const model = new MockLanguageModelV4({
+    doStream: [toolCallStep("calculator", "budget-call", {
+      expression: "2 + 2",
+    }, MAX_RUN_TOKENS)],
+  });
+  const result = await inTestEnvironment(() =>
+    runChatRoute({
+      question: "What is 2 + 2?",
+      model,
+      anonymous: true,
+    }),
+  );
+
+  assert.equal(model.doStreamCalls.length, 1);
+  assert.ok(result.logs.some((entry) =>
+    entry.event === "agent.run.token_budget_exceeded"));
+  assert.match(result.body, /token budget/i);
+  assert.ok(result.row);
+  assert.equal(result.row?.status, "ready");
+  assert.ok(result.row?.run_token_count >= MAX_RUN_TOKENS);
+});
+
+test("the production route records user cancellation and preserves streamed partial text", async () => {
+  const controller = new AbortController();
+  const model = stalledAnswerModel();
+  const abortTimer = setTimeout(() => controller.abort(), 25);
+  let result: Awaited<ReturnType<typeof runChatRoute>>;
+  try {
+    result = await inTestEnvironment(() =>
+      runChatRoute({
+        question: "Explain a JavaScript closure.",
+        model,
+        anonymous: true,
+        signal: controller.signal,
+      }),
+    );
+  } finally {
+    clearTimeout(abortTimer);
+  }
+
+  assert.match(result.body, /Partial answer\./);
+  assert.ok(result.logs.some((entry) =>
+    entry.event === "chat.question.completed" &&
+    entry.status === "aborted"));
+  assert.equal(result.logs.some((entry) =>
+    entry.event === "agent.run.wall_clock_exceeded"), false);
+});
+
+test("the production route reports its wall-clock timeout and stores partial output", async () => {
+  const model = stalledAnswerModel();
+  const result = await inTestEnvironment(() =>
+    runChatRoute({
+      question: "What is 2 + 2?",
+      model,
+      anonymous: true,
+      maxRunWallClockMs: 20,
+    }),
+  );
+
+  assert.equal(model.doStreamCalls.length, 1);
+  assert.match(result.body, /1-second time limit/i);
+  assert.match(result.body, /Partial answer\./);
+  assert.ok(result.row?.messages.some((message) =>
+    message.role === "assistant" &&
+    message.parts.some((part) =>
+      part.type === "text" && part.text.includes("Partial answer."))));
+  assert.ok(result.logs.some((entry) =>
+    entry.event === "agent.run.wall_clock_exceeded"));
+  assert.ok(result.logs.some((entry) =>
+    entry.event === "chat.question.completed" &&
+    entry.status === "failed"));
 });
 
 test("agent evaluation reports honest scores and traces isolated approvals and retries", () => {
