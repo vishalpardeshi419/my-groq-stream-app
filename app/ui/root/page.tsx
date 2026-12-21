@@ -4,12 +4,14 @@ import { useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import { Check, FileText, Pencil, Send, ShieldAlert, Square, X } from "lucide-react";
 import { useChat } from "@ai-sdk/react";
-import { authClient } from "@/lib/auth-client";
 import {
   DefaultChatTransport,
   lastAssistantMessageIsCompleteWithApprovalResponses,
   type UIMessage,
 } from "ai";
+import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
+import { authClient } from "@/lib/auth-client";
 
 type TokenAuditMetrics = {
   requestId: string;
@@ -27,6 +29,13 @@ type TokenAuditMetrics = {
   partialOutputTokenEstimate?: number;
 };
 
+type RagSource = {
+  citation: number;
+  source: string;
+  chunkIndex: number;
+  rrfScore: number;
+};
+
 type DocumentCitation = {
   id: number;
   chunkId: string;
@@ -37,6 +46,7 @@ type DocumentCitation = {
 
 type ChatData = {
   "token-audit": TokenAuditMetrics;
+  "rag-sources": RagSource[];
   "document-citations": DocumentCitation[];
 };
 type ChatApprovalResponse = {
@@ -68,7 +78,9 @@ export default function ChatComponent() {
   const router = useRouter();
   const { data: authSession, isPending: isAuthPending } = authClient.useSession();
   const [input, setInput] = useState("");
+  const [useKnowledgeBase, setUseKnowledgeBase] = useState(true);
   const [auditMetrics, setAuditMetrics] = useState<TokenAuditMetrics | null>(null);
+  const [ragSources, setRagSources] = useState<RagSource[]>([]);
   const [chatId, setChatId] = useState("");
   const [loadedOwnerKey, setLoadedOwnerKey] = useState<string | null>(null);
   const [restoreError, setRestoreError] = useState("");
@@ -92,11 +104,15 @@ export default function ChatComponent() {
           };
         }
         return {
-          body: { chatId, ...(latestMessage ? { message: latestMessage } : {}) },
+          body: {
+            chatId,
+            ...(latestMessage ? { message: latestMessage } : {}),
+            useKnowledgeBase,
+          },
         };
       },
     }),
-    [approvalResponses, chatId],
+    [approvalResponses, chatId, useKnowledgeBase],
   );
   const {
     messages,
@@ -118,6 +134,8 @@ export default function ChatComponent() {
     onData(dataPart) {
       if (dataPart.type === "data-token-audit") {
         setAuditMetrics(dataPart.data);
+      } else if (dataPart.type === "data-rag-sources") {
+        setRagSources(dataPart.data);
       }
     },
   });
@@ -339,12 +357,21 @@ export default function ChatComponent() {
               {message.parts.map((part, index) => {
                 if (part.type === "text") {
                   return (
-                    <p
-                      key={`${message.id}-${index}`}
-                      className="whitespace-pre-wrap"
-                    >
-                      {part.text}
-                    </p>
+                    message.role === "assistant" ? (
+                      <ReactMarkdown
+                        key={`${message.id}-${index}`}
+                        remarkPlugins={[remarkGfm]}
+                      >
+                        {part.text}
+                      </ReactMarkdown>
+                    ) : (
+                      <p
+                        key={`${message.id}-${index}`}
+                        className="whitespace-pre-wrap"
+                      >
+                        {part.text}
+                      </p>
+                    )
                   );
                 }
 
@@ -544,9 +571,29 @@ export default function ChatComponent() {
           </div>
         ))}
 
+        {ragSources.length > 0 && (
+          <section
+            aria-label="Sources used for the latest answer"
+            className="rounded-lg border border-gray-200 p-3 text-xs text-gray-600 dark:border-gray-700 dark:text-gray-400"
+          >
+            <h2 className="mb-2 font-semibold">PDF sources</h2>
+            <ul className="space-y-1">
+              {ragSources.map((source) => (
+                <li key={`${source.citation}-${source.source}-${source.chunkIndex}`}>
+                  [{source.citation}] {source.source}, chunk {source.chunkIndex}
+                  {" · "}
+                  RRF score {source.rrfScore.toFixed(4)}
+                </li>
+              ))}
+            </ul>
+          </section>
+        )}
+
         {(error || restoreError) && (
           <div className="rounded-lg bg-red-100 p-3 text-sm text-red-700 dark:bg-red-950 dark:text-red-300">
-            {restoreError || "Stream connection failed. Please try again."}
+            {restoreError ||
+              error?.message ||
+              "Stream connection failed. Please try again."}
           </div>
         )}
       </div>
@@ -559,12 +606,23 @@ export default function ChatComponent() {
             return;
           }
           setAuditMetrics(null);
+          setRagSources([]);
           setRestoreError("");
           void sendMessage({ text });
           setInput("");
         }}
         className="mt-2 flex flex-col gap-2 border-t pt-4"
       >
+        <label className="flex items-center gap-2 text-sm text-gray-600 dark:text-gray-400">
+          <input
+            type="checkbox"
+            checked={useKnowledgeBase}
+            onChange={(event) => setUseKnowledgeBase(event.currentTarget.checked)}
+            className="accent-blue-600"
+          />
+          Use PDF knowledge base
+          <span className="text-xs">(uncheck for indexed documents or regular chat)</span>
+        </label>
         <p className="text-xs text-gray-500">
           JavaScript questions use your indexed documents and citations; other
           questions use general chat.
@@ -578,7 +636,9 @@ export default function ChatComponent() {
             placeholder={
               pendingApproval
                 ? "Respond to the pending action above"
-                : "Ask Groq something..."
+                : useKnowledgeBase
+                  ? "Ask a question about your PDF..."
+                  : "Ask Groq something..."
             }
             disabled={isRestoring || pendingApproval}
             className="flex-1 rounded-lg border border-gray-300 bg-transparent px-4 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:opacity-60 dark:border-gray-700"
