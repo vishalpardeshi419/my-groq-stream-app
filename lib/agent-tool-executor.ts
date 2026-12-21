@@ -1,4 +1,5 @@
 import { countTokens } from "gpt-tokenizer/model/gpt-oss-120b";
+import { randomUUID } from "node:crypto";
 
 export type ToolExecutionFailure = {
   ok: false;
@@ -18,10 +19,14 @@ export type TruncatedToolOutput = {
 
 export type ToolExecutionEvent = {
   type: "started" | "retry" | "completed" | "failed" | "timeout" | "compacted";
+  toolCallId: string;
   toolName: string;
   attempt: number;
   delayMs?: number;
   code?: string;
+  durationMs?: number;
+  elapsedMs?: number;
+  retries?: number;
 };
 
 type ToolExecutionErrorReporter = (
@@ -40,11 +45,12 @@ type StructuredToolFailure = {
 
 export type ToolExecutorOptions = {
   timeoutMs?: number;
+  timeoutMsByTool?: Readonly<Record<string, number | null>>;
   maxRetries?: number;
   backoffBaseMs?: number;
   maxBackoffMs?: number;
   jitterMs?: number;
-  maxOutputTokens?: number;
+  maxOutputTokens?: number | null;
   retryTimeouts?: boolean;
   sleep?: (milliseconds: number, signal?: AbortSignal) => Promise<void>;
   random?: () => number;
@@ -198,7 +204,7 @@ function sleep(milliseconds: number, signal?: AbortSignal) {
 
 async function runWithTimeout<Result>(
   execute: (signal: AbortSignal) => Result | Promise<Result>,
-  timeoutMs: number,
+  timeoutMs: number | null,
   parentSignal?: AbortSignal,
 ): Promise<Result> {
   const controller = new AbortController();
@@ -206,13 +212,15 @@ async function runWithTimeout<Result>(
     ? AbortSignal.any([controller.signal, parentSignal])
     : controller.signal;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => {
-      const error = createAbortError();
-      controller.abort(error);
-      reject(error);
-    }, timeoutMs);
-  });
+  const timeout = timeoutMs === null
+    ? undefined
+    : new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          const error = createAbortError();
+          controller.abort(error);
+          reject(error);
+        }, timeoutMs);
+      });
   let onAbort: (() => void) | undefined;
   const aborted = new Promise<never>((_, reject) => {
     if (signal.aborted) {
@@ -226,7 +234,7 @@ async function runWithTimeout<Result>(
   try {
     return await Promise.race([
       Promise.resolve().then(() => execute(signal)),
-      timeout,
+      ...(timeout ? [timeout] : []),
       aborted,
     ]);
   } finally {
@@ -242,7 +250,13 @@ export function getToolFaultInjectorFromEnv(
   const mode = env.AGENT_FAULT_MODE;
   const rate = Number(env.AGENT_FAULT_RATE ?? "0");
   if (
-    !["timeout", "http-500", "bloated-output"].includes(mode ?? "") ||
+    ![
+      "timeout",
+      "http-500",
+      "bloated-output",
+      "malformed-json",
+      "unknown-tool",
+    ].includes(mode ?? "") ||
     !Number.isFinite(rate) ||
     rate <= 0 ||
     rate > 1
@@ -266,6 +280,18 @@ export function getToolFaultInjectorFromEnv(
         retryable: true,
       });
     }
+    if (mode === "malformed-json") {
+      return Object.assign(new SyntaxError("Simulated malformed tool JSON."), {
+        code: "malformed-json",
+        retryable: false,
+      });
+    }
+    if (mode === "unknown-tool") {
+      return Object.assign(
+        new Error('Simulated call to nonexistent tool "__missing_tool__".'),
+        { code: "unknown-tool", retryable: false },
+      );
+    }
     return createAbortError();
   };
 }
@@ -281,7 +307,7 @@ export function createAgentToolExecutor(
   const maxBackoffMs = options.maxBackoffMs ?? DEFAULT_MAX_BACKOFF_MS;
   const jitterMs = options.jitterMs ?? DEFAULT_JITTER_MS;
   const maxOutputTokens =
-    options.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS;
+    options.maxOutputTokens === undefined ? DEFAULT_MAX_OUTPUT_TOKENS : options.maxOutputTokens;
   const wait = options.sleep ?? sleep;
   const random = options.random ?? Math.random;
 
@@ -289,8 +315,12 @@ export function createAgentToolExecutor(
     toolName: string,
     input: unknown,
     execute: (context: { signal: AbortSignal }) => Result | Promise<Result>,
-    executionOptions: { maxRetries?: number; signal?: AbortSignal } = {},
+    executionOptions: { maxRetries?: number; signal?: AbortSignal; toolCallId?: string } = {},
   ): Promise<Result | ToolExecutionFailure | TruncatedToolOutput> {
+    const toolCallId = executionOptions.toolCallId ?? randomUUID();
+    const callStartedAt = Date.now();
+    const configuredTimeout = options.timeoutMsByTool?.[toolName];
+    const toolTimeoutMs = configuredTimeout === undefined ? timeoutMs : configuredTimeout;
     const key = `${toolName}:${stableSerialize(input)}`;
     const previous = results.get(key);
 
@@ -311,7 +341,15 @@ export function createAgentToolExecutor(
     > => {
       const retries = executionOptions.maxRetries ?? maxRetries;
       for (let attempt = 1; attempt <= retries + 1; attempt += 1) {
-        options.onEvent?.({ type: "started", toolName, attempt });
+        const attemptStartedAt = Date.now();
+        options.onEvent?.({
+          type: "started",
+          toolCallId,
+          toolName,
+          attempt,
+          elapsedMs: Math.max(0, Date.now() - callStartedAt),
+          retries: attempt - 1,
+        });
         try {
           const injected = await options.injectFault?.(toolName, input, attempt);
           const result = await runWithTimeout(
@@ -338,7 +376,7 @@ export function createAgentToolExecutor(
               }
               return execute({ signal });
             },
-            timeoutMs,
+            toolTimeoutMs,
             executionOptions.signal,
           );
           if (isRetryableResult(result) && attempt <= retries) {
@@ -348,27 +386,41 @@ export function createAgentToolExecutor(
             ) + Math.floor(random() * jitterMs);
             options.onEvent?.({
               type: "retry",
+              toolCallId,
               toolName,
               attempt,
               delayMs,
               code: result.code,
+              durationMs: Math.max(0, Date.now() - attemptStartedAt),
+              elapsedMs: Math.max(0, Date.now() - callStartedAt),
+              retries: attempt,
             });
             await wait(delayMs, executionOptions.signal);
             continue;
           }
-          const compacted = compactToolOutput(result, maxOutputTokens);
+          const compacted = maxOutputTokens === null
+            ? { value: result, compacted: false }
+            : compactToolOutput(result, maxOutputTokens);
           if (compacted.compacted) {
             options.onEvent?.({
               type: "compacted",
+              toolCallId,
               toolName,
               attempt,
               code: "output-truncated",
+              durationMs: Math.max(0, Date.now() - attemptStartedAt),
+              elapsedMs: Math.max(0, Date.now() - callStartedAt),
+              retries: attempt - 1,
             });
           }
           options.onEvent?.({
             type: isStructuredFailure(compacted.value) ? "failed" : "completed",
+            toolCallId,
             toolName,
             attempt,
+            durationMs: Math.max(0, Date.now() - attemptStartedAt),
+            elapsedMs: Math.max(0, Date.now() - callStartedAt),
+            retries: attempt - 1,
             ...(isStructuredFailure(compacted.value)
               ? { code: compacted.value.code }
               : {}),
@@ -386,9 +438,13 @@ export function createAgentToolExecutor(
           const timedOut = details.code === "timeout";
           options.onEvent?.({
             type: timedOut ? "timeout" : "failed",
+            toolCallId,
             toolName,
             attempt,
             code: details.code,
+            durationMs: Math.max(0, Date.now() - attemptStartedAt),
+            elapsedMs: Math.max(0, Date.now() - callStartedAt),
+            retries: attempt - 1,
           });
           const retryable =
             details.retryable &&
@@ -400,10 +456,14 @@ export function createAgentToolExecutor(
             ) + Math.floor(random() * jitterMs);
             options.onEvent?.({
               type: "retry",
+              toolCallId,
               toolName,
               attempt,
               delayMs,
               code: details.code,
+              durationMs: Math.max(0, Date.now() - attemptStartedAt),
+              elapsedMs: Math.max(0, Date.now() - callStartedAt),
+              retries: attempt,
             });
             await wait(delayMs, executionOptions.signal);
             continue;
@@ -411,7 +471,9 @@ export function createAgentToolExecutor(
           return {
             ok: false,
             error: timedOut
-              ? `Tool execution timed out after ${timeoutMs} ms.`
+              ? toolTimeoutMs === null
+                ? "Tool execution timed out."
+                : `Tool execution timed out after ${toolTimeoutMs} ms.`
               : getErrorMessage(error),
             code: details.code,
             retryable,

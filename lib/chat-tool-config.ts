@@ -1,6 +1,7 @@
 export const MAX_TOOL_STEPS = 8;
 export const MAX_RUN_TOKENS = 200_000;
 export const MAX_RUN_WALL_CLOCK_MS = 25_000;
+export const STALE_CHAT_RUN_MS = 5 * 60 * 1_000;
 export const MAX_TOOL_REPAIR_ATTEMPTS = 2;
 
 export function getRunTokenTotal({

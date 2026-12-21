@@ -1,8 +1,9 @@
+import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { auth } from "@/lib/auth";
-import { embedQuery } from "@/lib/rag/embeddings";
+import { withRequestTrace } from "@/lib/request-traces";
 import { RAG_MAX_SEARCH_RESULTS } from "@/lib/rag/constants";
-import { searchDocumentChunks } from "@/lib/rag/store";
+import { retrieveDocumentChunks } from "@/lib/rag/retrieve";
 
 const searchSchema = z.object({
   query: z.string().trim().min(1).max(1_000),
@@ -56,12 +57,14 @@ export async function POST(request: Request) {
     );
   }
 
+  return withRequestTrace("", userId, async () => {
   try {
-    const embedding = await embedQuery(parsed.data.query);
-    const results = await searchDocumentChunks({
+    const results = await retrieveDocumentChunks({
       userId,
-      embedding,
+      query: parsed.data.query,
       topK: parsed.data.topK ?? 5,
+      requestId: randomUUID(),
+      signal: request.signal,
     });
     return Response.json({ results });
   } catch (error) {
@@ -73,11 +76,9 @@ export async function POST(request: Request) {
       }),
     );
     return Response.json(
-      {
-        error:
-          "Unable to create a Gemini search embedding. Check server logs and retry.",
-      },
+      { error: "Unable to search the indexed documents. Check server logs and retry." },
       { status: 503 },
     );
   }
+  });
 }

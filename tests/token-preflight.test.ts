@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { isStepCount } from "ai";
+import { isStepCount, streamText, tool } from "ai";
 import type { ModelMessage } from "ai";
+import { MockLanguageModelV4, simulateReadableStream } from "ai/test";
 import { countTokens } from "gpt-tokenizer/model/gpt-oss-120b";
+import { z } from "zod";
 import {
   isRunTokenBudgetExceeded,
   MAX_RUN_TOKENS,
@@ -10,6 +12,7 @@ import {
 } from "../lib/chat-tool-config";
 import {
   compactToolResultHistory,
+  DEFAULT_GROQ_INPUT_TOKEN_BUDGET,
   estimateInputTokens,
   isWithinInputTokenBudget,
   selectRecentContextWithinBudget,
@@ -212,6 +215,192 @@ test("recent-context selection drops old complete turns when they exceed budget"
   assert.ok(selected.droppedMessageCount >= 2);
   assert.deepEqual(selected.messages[0], latestMessage);
   assert.equal(selected.estimate?.estimatedInputTokens, latestEstimate.estimatedInputTokens);
+});
+
+test("subsequent-step budgeting preserves complete tool-call and tool-result pairs", () => {
+  const recentMessages: ModelMessage[] = [
+    { role: "user", content: "What is the weather in Pune?" },
+    {
+      role: "assistant",
+      content: [
+        {
+          type: "tool-call",
+          toolCallId: "weather-call",
+          toolName: "get_weather",
+          input: { location: "Pune" },
+        },
+      ],
+    },
+    {
+      role: "tool",
+      content: [
+        {
+          type: "tool-result",
+          toolCallId: "weather-call",
+          toolName: "get_weather",
+          output: {
+            type: "json",
+            value: { ok: true, location: "Pune, IN", temperature: 26.75 },
+          },
+        },
+      ],
+    },
+  ];
+  const recentEstimate = estimateInputTokens({
+    messages: recentMessages,
+    systemPrompt,
+    toolSchemas,
+  });
+  assert.ok(recentEstimate);
+
+  const selected = selectRecentContextWithinBudget({
+    messages: [
+      { role: "user", content: "An older question. ".repeat(1_000) },
+      { role: "assistant", content: "An older answer. ".repeat(1_000) },
+      ...recentMessages,
+    ],
+    systemPrompt,
+    toolSchemas,
+    maxInputTokens: recentEstimate.estimatedInputTokens,
+  });
+
+  assert.ok(selected.messages);
+  assert.equal(selected.droppedMessageCount, 2);
+  const toolCall = selected.messages.find(
+    (message) =>
+      message.role === "assistant" &&
+      Array.isArray(message.content) &&
+      message.content.some(
+        (part) => part.type === "tool-call" && part.toolCallId === "weather-call",
+      ),
+  );
+  const toolResult = selected.messages.find(
+    (message) =>
+      message.role === "tool" &&
+      Array.isArray(message.content) &&
+      message.content.some(
+        (part) => part.type === "tool-result" && part.toolCallId === "weather-call",
+      ),
+  );
+  assert.ok(toolCall);
+  assert.ok(toolResult);
+});
+
+test("AI SDK prepareStep budgets the continuation after a tool result", async () => {
+  const usage = {
+    inputTokens: { total: 10, noCache: 10, cacheRead: 0, cacheWrite: 0 },
+    outputTokens: { total: 5, text: 5, reasoning: 0 },
+  };
+  const model = new MockLanguageModelV4({
+    doStream: [
+      {
+        stream: simulateReadableStream({
+          chunks: [
+            { type: "stream-start", warnings: [] },
+            {
+              type: "tool-call",
+              toolCallId: "weather-call",
+              toolName: "get_weather",
+              input: JSON.stringify({ location: "Pune" }),
+            },
+            {
+              type: "finish",
+              usage,
+              finishReason: { unified: "tool-calls", raw: "tool_calls" },
+            },
+          ],
+        }),
+      },
+      {
+        stream: simulateReadableStream({
+          chunks: [
+            { type: "stream-start", warnings: [] },
+            { type: "text-start", id: "answer" },
+            { type: "text-delta", id: "answer", delta: "26.75 C" },
+            { type: "text-end", id: "answer" },
+            {
+              type: "finish",
+              usage,
+              finishReason: { unified: "stop", raw: "stop" },
+            },
+          ],
+        }),
+      },
+    ],
+  });
+  const preparedSteps: number[] = [];
+  let continuationIncludedToolResult = false;
+  const result = streamText({
+    model,
+    system: systemPrompt,
+    messages: [{ role: "user", content: "What is the weather in Pune?" }],
+    tools: {
+      get_weather: tool({
+        inputSchema: z.object({ location: z.string() }),
+        execute: async () => ({
+          ok: true,
+          location: "Pune, IN",
+          temperature: 26.75,
+        }),
+      }),
+    },
+    stopWhen: isStepCount(2),
+    prepareStep: ({ messages, stepNumber }) => {
+      preparedSteps.push(stepNumber);
+      const selected = selectRecentContextWithinBudget({
+        messages,
+        systemPrompt,
+        toolSchemas,
+        maxInputTokens: DEFAULT_GROQ_INPUT_TOKEN_BUDGET,
+      });
+      assert.ok(selected.messages);
+      if (stepNumber === 1) {
+        continuationIncludedToolResult = selected.messages.some(
+          (message) =>
+            message.role === "tool" &&
+            Array.isArray(message.content) &&
+            message.content.some(
+              (part) =>
+                part.type === "tool-result" &&
+                part.toolCallId === "weather-call",
+            ),
+        );
+      }
+      return { messages: selected.messages };
+    },
+  });
+
+  assert.equal(await result.text, "26.75 C");
+  assert.deepEqual(preparedSteps, [0, 1]);
+  assert.equal(continuationIncludedToolResult, true);
+  assert.equal(model.doStreamCalls.length, 2);
+});
+
+test("Groq-sized context selection drops older turns and preserves the latest question", () => {
+  const latestQuestion: ModelMessage = {
+    role: "user",
+    content: "what is weather in pune",
+  };
+  const messages: ModelMessage[] = [
+    { role: "user", content: "Old question. ".repeat(4_000) },
+    { role: "assistant", content: "Old answer. ".repeat(4_000) },
+    latestQuestion,
+  ];
+
+  const selected = selectRecentContextWithinBudget({
+    messages,
+    systemPrompt,
+    toolSchemas,
+    maxInputTokens: DEFAULT_GROQ_INPUT_TOKEN_BUDGET,
+  });
+
+  assert.ok(selected.messages);
+  assert.ok(selected.droppedMessageCount > 0);
+  assert.deepEqual(selected.messages.at(-1), latestQuestion);
+  assert.ok(
+    selected.estimate &&
+      selected.estimate.estimatedInputTokens <= DEFAULT_GROQ_INPUT_TOKEN_BUDGET,
+  );
 });
 
 test("the shared stop condition allows at most eight model/tool steps", async () => {

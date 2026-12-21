@@ -217,6 +217,44 @@ test("retryable tool failures use exponential backoff and jitter", async () => {
   assert.equal(events.filter((event) => event === "retry").length, 2);
 });
 
+test("tool events include unique call IDs and terminal durations", async () => {
+  const events: Array<{
+    type: string;
+    toolCallId: string;
+    toolName: string;
+    attempt: number;
+    durationMs?: number;
+    elapsedMs?: number;
+    retries?: number;
+  }> = [];
+  const executeTool = createAgentToolExecutor(() => {}, {
+    sleep: async () => {},
+    onEvent: (event) => events.push(event),
+  });
+
+  await Promise.all([
+    executeTool("get_weather", { location: "Mumbai" }, async () => {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      return { ok: true, location: "Mumbai" };
+    }, { toolCallId: "weather-mumbai" }),
+    executeTool("get_weather", { location: "Delhi" }, async () => {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      return { ok: true, location: "Delhi" };
+    }, { toolCallId: "weather-delhi" }),
+  ]);
+
+  const terminals = events.filter((event) =>
+    event.type === "completed" || event.type === "failed" ||
+    event.type === "timeout");
+  assert.equal(terminals.length, 2);
+  assert.equal(new Set(terminals.map((event) => event.toolCallId)).size, 2);
+  for (const terminal of terminals) {
+    assert.equal(typeof terminal.durationMs, "number");
+    assert.ok((terminal.durationMs ?? -1) >= 0);
+    assert.equal(typeof terminal.elapsedMs, "number");
+  }
+});
+
 test("non-retryable failures are not retried", async () => {
   const { executeTool } = createExecutor();
   let executions = 0;
@@ -263,6 +301,51 @@ test("a timed-out execution aborts its signal and retries within the limit", asy
   assert.equal(executions, 2);
 });
 
+test("per-tool timeouts override the shared timeout", async () => {
+  const executeTool = createAgentToolExecutor(() => {}, {
+    timeoutMs: 100,
+    timeoutMsByTool: { short: 5 },
+    maxRetries: 0,
+  });
+  const result = await executeTool(
+    "short",
+    {},
+    ({ signal }) =>
+      new Promise<string>((_, reject) => {
+        signal.addEventListener("abort", () => reject(signal.reason), {
+          once: true,
+        });
+      }),
+  );
+
+  assert.deepEqual(result, {
+    ok: false,
+    error: "Tool execution timed out after 5 ms.",
+    code: "timeout",
+    retryable: true,
+  });
+});
+
+test("a tool without a timeout retains parent cancellation", async () => {
+  const executeTool = createAgentToolExecutor(() => {}, {
+    timeoutMs: 5,
+    timeoutMsByTool: { search_docs: null },
+    maxRetries: 0,
+  });
+  assert.equal(await executeTool("search_docs", {}, () =>
+    new Promise((resolve) => setTimeout(() => resolve("completed"), 20)),
+  ), "completed");
+  const controller = new AbortController();
+  const execution = executeTool("search_docs", { query: "second" }, ({ signal }) =>
+    new Promise((_, reject) => {
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+    }), { signal: controller.signal });
+  controller.abort(new Error("Request cancelled."));
+  const result = await execution;
+  assert.ok(result && typeof result === "object" && "ok" in result);
+  assert.equal(result.ok, false);
+});
+
 test("oversized tool results are compacted to a bounded preview", async () => {
   const executeTool = createAgentToolExecutor(() => {}, {
     maxOutputTokens: 64,
@@ -302,4 +385,45 @@ test("fault-injection mode and probability can be controlled per run", async () 
     ),
     undefined,
   );
+});
+
+test("malformed JSON and unknown-tool injections return safe non-retryable failures", async () => {
+  for (const [mode, expectedCode] of [
+    ["malformed-json", "malformed-json"],
+    ["unknown-tool", "unknown-tool"],
+  ] as const) {
+    let executions = 0;
+    const events: string[] = [];
+    const injectFault = getToolFaultInjectorFromEnv(
+      { AGENT_FAULT_MODE: mode, AGENT_FAULT_RATE: "1" },
+      () => 0,
+    );
+    assert.ok(injectFault);
+    const executeTool = createAgentToolExecutor(() => {}, {
+      injectFault,
+      backoffBaseMs: 0,
+      jitterMs: 0,
+      sleep: async () => {},
+      onEvent: ({ type }) => events.push(type),
+    });
+
+    const result = await executeTool("search_notes", { query: "meeting" }, () => {
+      executions += 1;
+      return searchNotes("meeting");
+    });
+
+    assert.deepEqual(result, {
+      ok: false,
+      error:
+        expectedCode === "malformed-json"
+          ? "Simulated malformed tool JSON."
+          : 'Simulated call to nonexistent tool "__missing_tool__".',
+      code: expectedCode,
+      retryable: false,
+    });
+    assert.equal(executions, 0);
+    assert.equal(events.filter((event) => event === "retry").length, 0);
+    assert.equal(events.filter((event) => event === "failed").length, 1);
+    assert.doesNotMatch(JSON.stringify(result), /(?:Error:|at\s+\S+\s+\()/);
+  }
 });
