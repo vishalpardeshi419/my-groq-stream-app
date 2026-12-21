@@ -20,6 +20,11 @@ export type DocumentChunk = DocumentSection & {
   tokenCount: number;
 };
 
+export type ChunkingOptions = {
+  chunkSizeTokens?: number;
+  overlapTokens?: number;
+};
+
 export function countDocumentTokens(sections: DocumentSection[]) {
   return sections.reduce(
     (total, section) =>
@@ -28,13 +33,30 @@ export function countDocumentTokens(sections: DocumentSection[]) {
   );
 }
 
-export function chunkDocumentSections(sections: DocumentSection[]) {
+export function chunkDocumentSections(
+  sections: DocumentSection[],
+  options: ChunkingOptions = {},
+) {
+  const chunkSizeTokens =
+    options.chunkSizeTokens ?? RAG_CHUNK_SIZE_TOKENS;
+  const overlapTokens =
+    options.overlapTokens ?? RAG_CHUNK_OVERLAP_TOKENS;
+  if (
+    !Number.isInteger(chunkSizeTokens) ||
+    chunkSizeTokens < 1 ||
+    !Number.isInteger(overlapTokens) ||
+    overlapTokens < 0 ||
+    overlapTokens >= chunkSizeTokens
+  ) {
+    throw new Error("Chunk size and overlap must be valid positive token counts.");
+  }
+
   const chunks: DocumentChunk[] = [];
 
   for (const section of sections) {
     const tokens = encode(section.text, TOKENIZER_OPTIONS);
     for (let start = 0; start < tokens.length; ) {
-      const end = Math.min(start + RAG_CHUNK_SIZE_TOKENS, tokens.length);
+      const end = Math.min(start + chunkSizeTokens, tokens.length);
       const text = decode(tokens.slice(start, end)).trim();
 
       if (text) {
@@ -48,7 +70,7 @@ export function chunkDocumentSections(sections: DocumentSection[]) {
       }
 
       if (end === tokens.length) break;
-      start = end - RAG_CHUNK_OVERLAP_TOKENS;
+      start = end - overlapTokens;
     }
   }
 

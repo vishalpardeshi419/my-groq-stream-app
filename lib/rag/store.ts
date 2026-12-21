@@ -4,9 +4,12 @@ import { getDatabasePool } from "@/lib/database";
 import {
   RAG_EMBEDDING_DIMENSIONS,
   RAG_EMBEDDING_MODEL,
-  RAG_MAX_SEARCH_RESULTS,
 } from "./constants";
 import type { DocumentChunk } from "./chunking";
+import {
+  searchRagChunks,
+  searchRagChunksWithTrace,
+} from "./search";
 
 function toVectorLiteral(vector: number[]) {
   return `[${vector.join(",")}]`;
@@ -138,42 +141,24 @@ export async function saveDocumentChunks(input: {
 
 export async function searchDocumentChunks(input: {
   userId: string;
+  query: string;
   embedding: number[];
   topK: number;
+  candidateCount?: number;
 }) {
-  const topK = Math.min(
-    Math.max(Math.trunc(input.topK), 1),
-    RAG_MAX_SEARCH_RESULTS,
-  );
-  const vector = toVectorLiteral(input.embedding);
-  const result = await getDatabasePool().query<{
-    chunk_id: string;
-    document_id: string;
-    source_file: string;
-    page_number: number | null;
-    section_title: string | null;
-    content: string;
-    token_count: number;
-    similarity: number;
-  }>(
-    `SELECT
-       chunks.id AS chunk_id,
-       documents.id AS document_id,
-       documents.source_file,
-       chunks.page_number,
-       chunks.section_title,
-       chunks.content,
-       chunks.token_count,
-       1 - (chunks.embedding <=> $1::vector) AS similarity
-     FROM rag_chunks AS chunks
-     INNER JOIN rag_documents AS documents
-       ON documents.id = chunks.document_id
-     WHERE documents.user_id = $2
-       AND documents.embedding_model = $3
-     ORDER BY chunks.embedding <=> $1::vector
-     LIMIT $4`,
-    [vector, input.userId, RAG_EMBEDDING_MODEL, topK],
-  );
+  const { candidateCount, ...searchInput } = input;
+  return searchRagChunks(getDatabasePool(), {
+    ...searchInput,
+    candidateCount,
+  });
+}
 
-  return result.rows;
+export async function searchDocumentChunksWithTrace(input: {
+  userId: string;
+  query: string;
+  embedding: number[];
+  topK: number;
+  candidateCount?: number;
+}) {
+  return searchRagChunksWithTrace(getDatabasePool(), input);
 }
